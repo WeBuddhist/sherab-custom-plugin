@@ -78,6 +78,8 @@ class ServiceJobView(APIView):
                 "transcript_edits": job.transcript_edits,
                 "course_draft": job.course_draft,
                 "course_approved": job.course_approved_at is not None,
+                # What the course already had when the suggestion was asked for, for the AI to continue it.
+                "course_context": job.course_context,
             }
         )
 
