@@ -157,6 +157,27 @@ class StudioJobsAPITest(ModuleStoreTestCase):
     def test_create_for_a_missing_course_is_not_found(self):
         assert self.create(course_id="course-v1:Nope+Nope+2026").status_code == 404
 
+    def test_one_recording_at_a_time_per_course(self):
+        for busy in ("queued", "transcribing", "needs_speaker_labels", "transcript_ready", "course_draft_ready",
+                     "writing_course"):
+            job = self.make_job(status=busy)
+            response = self.create()
+            assert response.status_code == 409, busy
+            assert "already in progress" in response.data["error"]
+            job.delete()
+        assert not RecordingJob.objects.exists()
+        self.s3.generate_presigned_url.assert_not_called()
+
+    def test_another_recording_once_the_last_is_done(self):
+        # A finished course, a failure, a start-over or an upload that never finished don't block the next one.
+        for done in ("course_ready", "failed", "cancelled", "uploading"):
+            self.make_job(status=done)
+        assert self.create().status_code == 201
+
+    def test_a_recording_in_progress_in_another_course_doesnt_block(self):
+        self.make_job(status="transcribing", course_id=CourseFactory.create().id)
+        assert self.create().status_code == 201
+
     def test_non_author_is_forbidden(self):
         job = self.make_job()
         self.client.force_authenticate(UserFactory())
@@ -205,6 +226,24 @@ class StudioJobsAPITest(ModuleStoreTestCase):
         assert response.status_code == 200
         assert response.data["job"]["status"] == "queued"
         self.redis.lpush.assert_called_once_with("studio_tool_service:jobs", f"course_from_recording:{job.id}")
+
+    def test_only_one_of_two_uploads_under_way_at_once_can_start(self):
+        # Two tabs (or two authors) each uploaded a recording: whichever starts first goes on, the other waits.
+        first, second = self.make_job(), self.make_job()
+        self.s3.head_object.return_value = {"ContentLength": 1000}
+
+        assert self.post_action("job-start", first).status_code == 200
+        response = self.post_action("job-start", second)
+
+        assert response.status_code == 409
+        assert "already in progress" in response.data["error"]
+        second.refresh_from_db()
+        assert second.status == "uploading"  # can still start once the first is done
+        self.redis.lpush.assert_called_once_with("studio_tool_service:jobs", f"course_from_recording:{first.id}")
+
+        first.status = "course_ready"
+        first.save()
+        assert self.post_action("job-start", second).status_code == 200
 
     def test_start_before_the_upload_finished(self):
         job = self.make_job()
@@ -451,6 +490,16 @@ class StudioJobsAPITest(ModuleStoreTestCase):
     def test_reuse_needs_a_kept_recording(self):
         for job in (self.make_job(status="failed"), self.make_job(status="cancelled", recording_kept=False)):
             assert self.reuse(job).status_code == 409
+        self.s3.copy.assert_not_called()
+
+    def test_reuse_waits_for_a_recording_in_progress(self):
+        old = self.make_job(status="cancelled", recording_kept=True)
+        self.make_job(status="transcribing")
+
+        assert self.reuse(old).status_code == 409
+
+        old.refresh_from_db()
+        assert old.recording_kept  # still there for when the other recording is done
         self.s3.copy.assert_not_called()
 
     def test_reuse_needs_consent_and_valid_details(self):

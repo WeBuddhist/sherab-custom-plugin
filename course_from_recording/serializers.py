@@ -154,10 +154,13 @@ class LessonSerializer(serializers.Serializer):
         return attrs
 
 
+MAX_SECTION_LESSONS = 50
+
+
 class SectionSerializer(serializers.Serializer):
     id = serializers.CharField(max_length=32)
     title = serializers.CharField(max_length=255)
-    lessons = LessonSerializer(many=True, min_length=1, max_length=50)
+    lessons = LessonSerializer(many=True, min_length=1, max_length=MAX_SECTION_LESSONS)
 
 
 class CourseDraftSerializer(serializers.Serializer):
@@ -166,10 +169,20 @@ class CourseDraftSerializer(serializers.Serializer):
     version = serializers.IntegerField(min_value=1, max_value=1)
     course_title = serializers.CharField(max_length=255, allow_blank=True)
     sections = SectionSerializer(many=True, min_length=1, max_length=30)
+    # The author's choice: write the recording as one section, titled course_title, instead of the sections
+    # the service suggested. The sections stay as they are in the draft, so it can be switched back.
+    single_section = serializers.BooleanField(default=False)
 
     def validate(self, attrs):
         ids = [section["id"] for section in attrs["sections"]]
         lessons = [lesson for section in attrs["sections"] for lesson in section["lessons"]]
+        if attrs["single_section"]:
+            if not attrs["course_title"].strip():
+                raise serializers.ValidationError(_("Give the section a title."))
+            if len([lesson for lesson in lessons if lesson["include"]]) > MAX_SECTION_LESSONS:
+                raise serializers.ValidationError(
+                    _("One section can have at most {count} lessons.").format(count=MAX_SECTION_LESSONS)
+                )
         ids += [lesson["id"] for lesson in lessons]
         if len(set(ids)) != len(ids):
             raise serializers.ValidationError(_("Each section and lesson needs its own id."))

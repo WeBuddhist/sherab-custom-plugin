@@ -1,7 +1,8 @@
 """
 Studio API for the "From a teaching recording" tool, used by the studio-extension MFE.
 
-    POST api/course-from-recording/v1/jobs/                 -> create a job, returns an S3 upload link
+    POST api/course-from-recording/v1/jobs/                 -> create a job, returns an S3 upload link (409 while
+                                                               another recording of the course is in progress)
     GET  api/course-from-recording/v1/jobs/?course_id=...   -> the course's latest job (or null), and the upload limit
     GET  api/course-from-recording/v1/jobs/<id>/            -> one job, with links to its outputs
     POST api/course-from-recording/v1/jobs/<id>/start/      -> check the upload is in S3, then queue it
@@ -40,8 +41,8 @@ from common.djangoapps.student.auth import has_course_author_access
 from course_partnerships.helpers import get_course_key_or_error
 from xmodule.modulestore.django import modulestore
 
-from . import services
-from .models import RecordingJob
+from . import outline, services
+from .models import BUSY_STATUSES, RecordingJob
 from .serializers import (
     BuildCourseSerializer,
     CourseDraftSerializer,
@@ -70,6 +71,24 @@ def forbidden_response():
     return Response({"error": _("You do not have permission to edit this course.")}, status=status.HTTP_403_FORBIDDEN)
 
 
+def busy_response(course_key, job=None):
+    """
+    A 409 if another recording of the course (not ``job``) is still on its way into it (running, or waiting for
+    the author), else None. One at a time, so two recordings never write into the course at once. Checked when a
+    job is created and again when it starts: two uploads can be under way at once (two tabs, two authors), and
+    only one of them may go on.
+    """
+    others = RecordingJob.objects.filter(course_id=course_key, status__in=BUSY_STATUSES)
+    if job is not None:
+        others = others.exclude(id=job.id)
+    if others.exists():
+        return Response(
+            {"error": _("A recording is already in progress for this course. Finish it or start it over first.")},
+            status=status.HTTP_409_CONFLICT,
+        )
+    return None
+
+
 def serialize_job(job):
     return {
         "id": str(job.id),
@@ -91,6 +110,7 @@ def serialize_job(job):
         "course_draft": job.course_draft,
         "course_approved": job.course_approved_at is not None,
         "course_sections": job.course_sections,
+        "course_context": job.course_context,
         "created": job.created.isoformat(),
         "modified": job.modified.isoformat(),
     }
@@ -184,6 +204,9 @@ class JobsView(AuthorAPIView):
             return forbidden_response()
         if modulestore().get_course(course_key) is None:
             return Response({"error": _("Course not found.")}, status=status.HTTP_404_NOT_FOUND)
+        busy = busy_response(course_key)
+        if busy:
+            return busy
 
         job = RecordingJob.objects.create(
             course_id=course_key,
@@ -229,6 +252,9 @@ class JobStartView(AuthorAPIView):
                 {"error": _("The uploaded file is not the one this job was created for.")},
                 status=status.HTTP_409_CONFLICT,
             )
+        busy = busy_response(job.course_id, job)
+        if busy:
+            return busy
         return self.queue(job, from_status=RecordingJob.Status.UPLOADING)
 
 
@@ -370,6 +396,9 @@ class JobReuseRecordingView(AuthorAPIView):
                     {"error": _("This recording is no longer kept. Upload it again.")},
                     status=status.HTTP_409_CONFLICT,
                 )
+            busy = busy_response(old.course_id)
+            if busy:
+                return busy
             old.recording_kept = False
             old.save(update_fields=["recording_kept", "modified"])
             job = RecordingJob.objects.create(
@@ -405,7 +434,12 @@ class JobSuggestCourseView(AuthorAPIView):
             return error
         if job.status != RecordingJob.Status.TRANSCRIPT_READY:
             return Response({"error": _("The transcript is not ready yet.")}, status=status.HTTP_409_CONFLICT)
-        return self.queue(job, from_status=RecordingJob.Status.TRANSCRIPT_READY)
+        # What the course has now, so the suggestion continues it (empty for a new course).
+        return self.queue(
+            job,
+            from_status=RecordingJob.Status.TRANSCRIPT_READY,
+            also_set={"course_context": outline.course_so_far(job.course_id)},
+        )
 
 
 class JobCourseDraftView(AuthorAPIView):

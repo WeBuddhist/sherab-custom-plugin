@@ -102,6 +102,11 @@ class RecordingJob(TimeStampedModel):
     course_sections = models.JSONField(
         default=list, blank=True, help_text=_("The sections written into the course (usage keys).")
     )
+    # Taken when the author asks for a suggestion, so the AI continues the course instead of repeating it
+    # (course_from_recording.outline.course_so_far). Empty for a new course.
+    course_context = models.JSONField(
+        default=dict, blank=True, help_text=_("What the course already had: its sections and lessons, in short.")
+    )
 
     class Meta:
         ordering = ["-created"]
@@ -146,4 +151,12 @@ ACTIVE_STATUSES = (
     RecordingJob.Status.SUGGESTING,
     RecordingJob.Status.CUTTING_AUDIO,
     RecordingJob.Status.WRITING_COURSE,
+)
+
+# A recording on its way into the course: running, or waiting for the author. A course has one at a time, so
+# two never write into it at once; an upload that never finished doesn't count.
+BUSY_STATUSES = ACTIVE_STATUSES + (
+    RecordingJob.Status.NEEDS_SPEAKER_LABELS,
+    RecordingJob.Status.TRANSCRIPT_READY,
+    RecordingJob.Status.COURSE_DRAFT_READY,
 )

@@ -13,6 +13,10 @@ Every lesson the author kept becomes a subsection of four unit pages:
 
 Sections are added at the end of the course outline and nothing is published: authors keep editing the
 draft in Studio. If any page can't be written, what was written is removed again (the builder's strict mode).
+
+Section titles are numbered on from the sections the course already has ("༥། title" after four), so a
+recording added to a course continues it. If the author chose one section (the draft's single_section), every
+kept lesson goes into one section titled with the draft's course_title.
 """
 
 import logging
@@ -22,6 +26,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from django.utils.translation import gettext as _
 
 from ai_course_creator.services.course_builder import CourseBuildError, apply_course_json, user_can_author
+from xmodule.modulestore.django import modulestore
 
 from . import services
 from .serializers import included_lessons
@@ -147,10 +152,24 @@ def lesson_units(lesson, tracks, translator_label, paragraphs):
     return units
 
 
-def build_course_json(draft, lines, edits, audio_urls, translator_label):
-    """The draft as the AI course creator's course JSON: only the lessons kept, and sections that have any."""
+def section_title(number, title):
+    """The title as written in the course, "༥། title": the section's number in the course, in Tibetan digits."""
+    return f"{str(number).translate(TIBETAN_DIGITS)}། {title.strip()}"
+
+
+def build_course_json(draft, lines, edits, audio_urls, translator_label, first_number=1):
+    """
+    The draft as the AI course creator's course JSON: only the lessons kept, and sections that have any,
+    numbered from ``first_number``. One section of every kept lesson when the author chose single_section.
+    """
+    draft_sections = draft["sections"]
+    if draft.get("single_section"):
+        draft_sections = [{
+            "title": draft.get("course_title", ""),
+            "lessons": [lesson for section in draft["sections"] for lesson in section["lessons"]],
+        }]
     sections = []
-    for section in draft["sections"]:
+    for section in draft_sections:
         subsections = [
             {
                 "title": lesson["title"],
@@ -165,7 +184,10 @@ def build_course_json(draft, lines, edits, audio_urls, translator_label):
             if lesson["include"]
         ]
         if subsections:
-            sections.append({"title": section["title"], "subsections": subsections})
+            sections.append({
+                "title": section_title(first_number + len(sections), section["title"]),
+                "subsections": subsections,
+            })
     return {"courseTitle": draft.get("course_title", ""), "sections": sections}
 
 
@@ -209,7 +231,12 @@ def write_course(job, lesson_audio):
         raise CourseWriteError(_("The lesson audio could not be copied. Try again in a few minutes.")) from error
 
     translator_label = (job.metadata.get("translator_language") or "").strip() or LABELS["translator_track"]
-    course_json = build_course_json(job.course_draft, lines, job.transcript_edits, audio_urls, translator_label)
+    # Counted now, not when the draft was suggested: the author may have changed the outline since. A failed
+    # attempt leaves nothing behind (strict mode), so a retry counts the same.
+    first_number = len(modulestore().get_course(job.course_id).children) + 1
+    course_json = build_course_json(
+        job.course_draft, lines, job.transcript_edits, audio_urls, translator_label, first_number
+    )
     # Strict: a lesson missing a page is not what the author approved, so one page that can't be made
     # removes everything written and fails.
     try:

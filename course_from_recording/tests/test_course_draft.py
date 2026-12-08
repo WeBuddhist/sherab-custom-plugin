@@ -24,7 +24,7 @@ from course_from_recording.models import RecordingJob
 from course_from_recording.tests import views_outside_transactions
 from xmodule.modulestore.django import modulestore
 from xmodule.modulestore.tests.django_utils import ModuleStoreTestCase
-from xmodule.modulestore.tests.factories import CourseFactory
+from xmodule.modulestore.tests.factories import BlockFactory, CourseFactory
 
 PUBLIC_URL = "https://public-assets.s3.ap-south-1.amazonaws.com"
 CONFIG = {
@@ -85,6 +85,30 @@ def a_draft():
     }
 
 
+def a_long_draft(lessons):
+    """A draft of two sections with ``lessons`` lessons in all, one transcript line each."""
+    made = [lesson(f"l{n}", f"སློབ་ཚན་{n}", n, n, float(n), n + 1.0) for n in range(lessons)]
+    half = lessons // 2
+    return {
+        "version": 1,
+        "course_title": "གསུང་ཆོས།",
+        "sections": [
+            {"id": "s1", "title": "ལེའུ་དང་པོ།", "lessons": made[:half]},
+            {"id": "s2", "title": "ལེའུ་གཉིས་པ།", "lessons": made[half:]},
+        ],
+    }
+
+
+def add_section(course, title, lessons=()):
+    """A section already in the course: ``lessons`` are (title, page title, page html) subsections."""
+    chapter = BlockFactory.create(parent=course, category="chapter", display_name=title)
+    for lesson_title, page_title, html in lessons:
+        sequential = BlockFactory.create(parent=chapter, category="sequential", display_name=lesson_title)
+        vertical = BlockFactory.create(parent=sequential, category="vertical", display_name=page_title)
+        BlockFactory.create(parent=vertical, category="html", display_name=page_title, data=html)
+    return chapter
+
+
 def not_found(*_args, **_kwargs):
     raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
 
@@ -143,6 +167,27 @@ class AuthorDraftAPITest(CourseDraftTestCase):
         assert response.data["job"]["status"] == "queued"
         self.redis.lpush.assert_called_once_with("studio_tool_service:jobs", f"course_from_recording:{job.id}")
 
+    def test_suggesting_keeps_what_the_course_already_has(self):
+        add_section(self.course, "༡། ཐོག་མ།", [("སྐྱབས་འགྲོ།", course.LABELS["key_points"],
+                                              f"<h3>{course.LABELS['summary']}</h3><p>སྐྱབས་འགྲོའི་བསྡུས་དོན།</p>")])
+        job = self.make_job(status="transcript_ready", course_draft={})
+
+        assert self.call("job-suggest", job).status_code == 200
+
+        job.refresh_from_db()
+        assert job.course_context == {
+            "course_name": self.course.display_name,
+            "sections": [{"title": "༡། ཐོག་མ།", "lessons": [
+                {"title": "སྐྱབས་འགྲོ།", "summary": "སྐྱབས་འགྲོའི་བསྡུས་དོན།"}
+            ]}],
+        }
+
+    def test_a_new_course_has_nothing_to_continue(self):
+        job = self.make_job(status="transcript_ready", course_draft={})
+        assert self.call("job-suggest", job).status_code == 200
+        job.refresh_from_db()
+        assert job.course_context == {}
+
     def test_suggesting_only_from_a_checked_transcript(self):
         for status in ("transcribing", "course_draft_ready", "course_ready"):
             assert self.call("job-suggest", self.make_job(status=status)).status_code == 409
@@ -170,6 +215,33 @@ class AuthorDraftAPITest(CourseDraftTestCase):
         assert job.course_draft["sections"][1]["lessons"][0]["include"] is False
         assert job.course_draft["sections"][0]["lessons"][0]["mcq"][0]["answer"] == 2
         assert job.course_draft["sections"][0]["lessons"][0]["reflection"] == ["བསམ་ཞིབ་གཅིག་པུ།"]
+
+    def test_the_author_makes_it_one_section_and_back(self):
+        job = self.make_job()
+        draft = {**a_draft(), "single_section": True, "course_title": "སྐྱབས་འགྲོ་དང་བསྔོ་བ།"}
+
+        assert self.call("job-course-draft", job, "put", draft).status_code == 200
+        job.refresh_from_db()
+        assert (job.course_draft["single_section"], job.course_draft["course_title"]) == (True, "སྐྱབས་འགྲོ་དང་བསྔོ་བ།")
+        assert len(job.course_draft["sections"]) == 2  # the suggested sections stay, to switch back to
+
+        assert self.call("job-course-draft", job, "put", {**draft, "single_section": False}).status_code == 200
+        job.refresh_from_db()
+        assert job.course_draft["single_section"] is False
+
+    def test_one_section_needs_a_title(self):
+        job = self.make_job()
+        draft = {**a_draft(), "single_section": True, "course_title": "  "}
+        assert self.call("job-course-draft", job, "put", draft).status_code == 400
+
+    def test_one_section_holds_at_most_fifty_kept_lessons(self):
+        job = self.make_job(course_draft=a_long_draft(51))
+        draft = {**a_long_draft(51), "single_section": True}
+
+        assert self.call("job-course-draft", job, "put", draft).status_code == 400
+
+        draft["sections"][0]["lessons"][0]["include"] = False  # lessons switched off don't count
+        assert self.call("job-course-draft", job, "put", draft).status_code == 200
 
     def test_lessons_cant_be_moved_added_or_removed(self):
         job = self.make_job()
@@ -280,6 +352,11 @@ class ServiceDraftAPITest(CourseDraftTestCase):
         data = self.client.get(self.url(job)).data
         assert (data["course_approved"], data["course_draft"]) == (True, a_draft())
 
+    def test_the_service_reads_what_the_course_already_had(self):
+        context = {"course_name": "Demo", "sections": [{"title": "༡། ཐོག་མ།", "lessons": []}]}
+        job = self.make_job(status="suggesting", course_context=context)
+        assert self.client.get(self.url(job)).data["course_context"] == context
+
     def test_cutting_and_writing_are_running_steps(self):
         job = self.make_job(status="queued")
         for step in ("cutting_audio", "writing_course"):
@@ -319,7 +396,7 @@ class WriteCourseTest(CourseDraftTestCase):
         assert len(job.course_sections) == 2
 
         first, second = (self.block(key) for key in job.course_sections)
-        assert (first.display_name, second.display_name) == ("ལེའུ་དང་པོ།", "ལེའུ་གཉིས་པ།")
+        assert (first.display_name, second.display_name) == ("༡། ལེའུ་དང་པོ།", "༢། ལེའུ་གཉིས་པ།")
         # The lesson switched off is left out.
         assert [sub.display_name for sub in first.get_children()] == ["སྐྱབས་འགྲོ།"]
         units = first.get_children()[0].get_children()
@@ -354,6 +431,39 @@ class WriteCourseTest(CourseDraftTestCase):
         # Nothing is published. (Sections and subsections are always "published" containers in Open edX; the
         # pages inside them stay drafts, so learners see none of it until an author publishes.)
         assert not any(self.store.has_published_version(unit) for unit in units)
+
+    def test_sections_are_numbered_on_from_the_course(self):
+        for title in ("ཀ", "ཁ", "ག", "ང"):
+            add_section(self.course, title)
+        job = self.make_job(status="writing_course")
+
+        assert self.write(job).data["status"] == "course_ready"
+
+        titles = [chapter.display_name for chapter in self.store.get_course(self.course.id).get_children()]
+        assert titles == ["ཀ", "ཁ", "ག", "ང", "༥། ལེའུ་དང་པོ།", "༦། ལེའུ་གཉིས་པ།"]
+
+    def test_a_section_with_no_kept_lesson_takes_no_number(self):
+        draft = a_draft()
+        draft["sections"][0]["lessons"][0]["include"] = False
+        job = self.make_job(status="writing_course", course_draft=draft)
+
+        self.write(job, {"s2-l1": self.AUDIO["s2-l1"]})
+
+        job.refresh_from_db()
+        assert [self.block(key).display_name for key in job.course_sections] == ["༡། ལེའུ་གཉིས་པ།"]
+
+    def test_one_section_holds_every_kept_lesson(self):
+        add_section(self.course, "ཀ")
+        draft = {**a_draft(), "single_section": True, "course_title": "སྐྱབས་འགྲོ་དང་བསྔོ་བ།"}
+        job = self.make_job(status="writing_course", course_draft=draft)
+
+        assert self.write(job).data["status"] == "course_ready"
+
+        job.refresh_from_db()
+        assert len(job.course_sections) == 1
+        section = self.block(job.course_sections[0])
+        assert section.display_name == "༢། སྐྱབས་འགྲོ་དང་བསྔོ་བ།"
+        assert [sub.display_name for sub in section.get_children()] == ["སྐྱབས་འགྲོ།", "བསྔོ་བ།"]
 
     def test_the_clips_are_copied_to_the_public_bucket(self):
         job = self.make_job(status="writing_course")
