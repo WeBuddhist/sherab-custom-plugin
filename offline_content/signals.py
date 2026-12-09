@@ -7,7 +7,7 @@ from django.dispatch import receiver
 
 from openedx.core.djangoapps.waffle_utils.models import WaffleFlagCourseOverrideModel
 from openedx.features.offline_mode.tasks import generate_offline_content_for_course
-from openedx.features.offline_mode.toggles import WAFFLE_FLAG_NAMESPACE, is_offline_mode_enabled
+from openedx.features.offline_mode.toggles import WAFFLE_FLAG_NAMESPACE
 
 OFFLINE_MODE_FLAG_NAME = f"{WAFFLE_FLAG_NAMESPACE}.enable_offline_mode"
 
@@ -19,11 +19,12 @@ def build_zips_when_override_saved(sender, instance, **kwargs):  # pylint: disab
 
     If a course is already published and an admin turns on the offline mode flag,
     no publish happens. This receiver kicks off the ZIP build immediately on commit.
+    A build starts only when this saved row is Enabled and Force On.
     """
     if instance.waffle_flag != OFFLINE_MODE_FLAG_NAME:
         return
 
-    if not is_offline_mode_enabled(instance.course_id):
+    if not (instance.enabled and instance.override_choice == WaffleFlagCourseOverrideModel.ALL_CHOICES.on):
         return
 
     transaction.on_commit(
