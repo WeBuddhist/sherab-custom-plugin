@@ -23,12 +23,14 @@ import logging
 from xml.sax.saxutils import escape
 
 from botocore.exceptions import BotoCoreError, ClientError
+from django.utils import timezone
 from django.utils.translation import gettext as _
 
 from ai_course_creator.services.course_builder import CourseBuildError, apply_course_json, user_can_author
 from xmodule.modulestore.django import modulestore
 
 from . import services
+from .models import RecordingJob
 from .serializers import included_lessons
 
 log = logging.getLogger(__name__)
@@ -247,3 +249,29 @@ def write_course(job, lesson_audio):
             _("The course could not be written into Studio, so nothing was added. Try again in a few minutes.")
         ) from error
     return result["sectionLocators"]
+
+
+def delete_working_files(job):
+    """
+    Once the course is written nothing reads the job's own files any more (the course plays its clips from the
+    public bucket, and another recording reads the course from Studio), so delete them all, the recording too,
+    rather than keep them in S3 for good. The job's record stays.
+
+    Returns how many files were deleted, or None if they could not all be: that is only logged, since the course
+    is fine, and the job keeps its list of files so a later call (the service's, or the
+    delete_finished_recording_files command) tries again.
+    """
+    if not job.results and not job.speaker_groups:
+        return 0  # already deleted
+    try:
+        deleted = services.delete_files(job)
+    except (BotoCoreError, ClientError, services.NotConfigured, services.FilesNotDeleted):
+        log.exception("Recording job %s: the course is written, but its files could not all be deleted", job.id)
+        return None
+    # The links to them would lead nowhere.
+    RecordingJob.objects.filter(id=job.id).update(
+        results={}, speaker_groups=[], recording_kept=False, modified=timezone.now()
+    )
+    job.results, job.speaker_groups, job.recording_kept = {}, [], False
+    log.info("Recording job %s: the course is written; %s working files deleted", job.id, deleted)
+    return deleted

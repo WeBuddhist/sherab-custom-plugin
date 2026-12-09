@@ -342,6 +342,12 @@ class JobStartOverView(AuthorAPIView):
                     {"error": _("The recording is still uploading. Start over once it has finished.")},
                     status=status.HTTP_409_CONFLICT,
                 )
+            # The recording is deleted once the course is written (views_service.ServiceCourseView).
+            if keep and job.status == RecordingJob.Status.COURSE_READY:
+                return Response(
+                    {"error": _("The recording was deleted once the course was made. Upload it again.")},
+                    status=status.HTTP_409_CONFLICT,
+                )
             # A deleted recording can't come back.
             if keep and job.status == RecordingJob.Status.CANCELLED and not job.recording_kept:
                 return Response(
@@ -364,7 +370,7 @@ class JobStartOverView(AuthorAPIView):
             job.save()
         try:
             deleted = services.delete_files(job, keep_recording=keep)
-        except (BotoCoreError, ClientError):
+        except (BotoCoreError, ClientError, services.FilesNotDeleted):
             log.exception("Could not delete the files of recording job %s", job.id)
             return Response(
                 {

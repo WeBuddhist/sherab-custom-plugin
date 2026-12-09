@@ -26,7 +26,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from . import services
-from .course import CourseWriteError, write_course
+from .course import CourseWriteError, delete_working_files, write_course
 from .models import ACTIVE_STATUSES, RecordingJob
 from .serializers import CourseAudioSerializer, ServiceUpdateSerializer
 
@@ -136,7 +136,8 @@ class ServiceJobView(APIView):
 class ServiceCourseView(APIView):
     """
     The service has cut the lesson clips (into the job's folder): copy them to the public bucket and write
-    the approved draft into the course. Called once the job is at writing_course.
+    the approved draft into the course. Called once the job is at writing_course. Once the course is written,
+    the job's own files (the recording, transcript and clips in its folder) are deleted.
 
     Writing takes a while (S3 copies, then every page of the course), so it runs outside any database
     transaction and without locking the job's row: the author's Start over and the service's reports aren't
@@ -173,6 +174,7 @@ class ServiceCourseView(APIView):
     def write(self, job, lessons):
         job.refresh_from_db()  # read again under the lock: an earlier request may have just finished
         if job.status == RecordingJob.Status.COURSE_READY:
+            delete_working_files(job)  # in case deleting them failed the first time
             return Response({"status": job.status, "sections": job.course_sections})
         if job.status != RecordingJob.Status.WRITING_COURSE:
             return Response(
@@ -210,6 +212,8 @@ class ServiceCourseView(APIView):
                 job.error = ""
                 job.course_sections = sections
                 job.save(update_fields=["course_sections", "status", "progress", "error", "modified"])
+        if job.status == RecordingJob.Status.COURSE_READY:
+            delete_working_files(job)
         return Response({"status": job.status, "sections": sections})
 
     @staticmethod
