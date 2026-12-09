@@ -40,6 +40,10 @@ class NotConfigured(Exception):
     """STUDIO_TOOL_SERVICE is missing a value, so the tool can't run on this server."""
 
 
+class FilesNotDeleted(Exception):
+    """S3 answered, but some of the files were not deleted (e.g. Studio's key may not delete them)."""
+
+
 def tool_settings():
     config = getattr(settings, "STUDIO_TOOL_SERVICE", None) or {}
     missing = [name for name in REQUIRED_SETTINGS if not config.get(name)]
@@ -215,7 +219,7 @@ def speaker_groups_with_urls(job):
 def delete_files(job, keep_recording=False):
     """
     Delete the job's files from S3: everything in its folder, or everything but the recording.
-    Returns how many files were deleted.
+    Returns how many files were deleted. Raises FilesNotDeleted if S3 kept some of them.
     """
     client, bucket = s3_client(), tool_settings()["BUCKET"]
     keep = original_key(job) if keep_recording else None
@@ -225,9 +229,17 @@ def delete_files(job, keep_recording=False):
         for item in page.get("Contents", [])
         if item["Key"] != keep
     ]
+    failed = []
     for start in range(0, len(keys), 1000):  # S3 deletes at most 1000 files per request
-        client.delete_objects(
+        answer = client.delete_objects(
             Bucket=bucket, Delete={"Objects": [{"Key": key} for key in keys[start : start + 1000]], "Quiet": True}
+        )
+        # Not an exception: S3 answers 200 and lists the files it could not delete.
+        failed.extend(answer.get("Errors") or [])
+    if failed:
+        first = failed[0]
+        raise FilesNotDeleted(
+            f"{len(failed)} of {len(keys)} files were not deleted, e.g. {first.get('Key')}: {first.get('Code')}"
         )
     return len(keys)
 

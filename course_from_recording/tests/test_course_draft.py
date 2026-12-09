@@ -12,6 +12,7 @@ from unittest import mock
 import redis
 from botocore.exceptions import ClientError
 from django.core.cache import cache
+from django.core.management import CommandError, call_command
 from django.test import SimpleTestCase, override_settings
 from django.urls import reverse
 from opaque_keys.edx.keys import UsageKey
@@ -19,7 +20,7 @@ from rest_framework.test import APIClient
 
 from ai_course_creator.services import course_builder, llm_client
 from common.djangoapps.student.tests.factories import UserFactory
-from course_from_recording import course
+from course_from_recording import course, services
 from course_from_recording.models import RecordingJob
 from course_from_recording.tests import views_outside_transactions
 from xmodule.modulestore.django import modulestore
@@ -571,6 +572,76 @@ class WriteCourseTest(CourseDraftTestCase):
         assert job.status == "cancelled"
         assert len(job.course_sections) == 2  # the sections written stay in the course, and are on record
 
+    def files_in_folder(self, job, *paths):
+        self.s3.get_paginator.return_value.paginate.return_value = [
+            {"Contents": [{"Key": f"{services.job_folder(job)}/{path}"} for path in paths]}
+        ]
+
+    def deleted_keys(self):
+        return sorted(
+            item["Key"] for call in self.s3.delete_objects.call_args_list for item in call.kwargs["Delete"]["Objects"]
+        )
+
+    def test_once_written_the_jobs_own_files_are_deleted_recording_and_all(self):
+        job = self.make_job(
+            status="writing_course",
+            speaker_groups=[{"group": "1", "minutes": 3.0, "samples": ["1-voices/samples/voice-1_sample-1.mp3"]}],
+        )
+        self.files_in_folder(job, "0-original/teaching.mp3", "3-transcript/transcript.json", "5-lessons/a_bo.mp3")
+
+        assert self.write(job).data["status"] == "course_ready"
+
+        folder = services.job_folder(job)
+        assert self.deleted_keys() == [
+            f"{folder}/0-original/teaching.mp3",
+            f"{folder}/3-transcript/transcript.json",
+            f"{folder}/5-lessons/a_bo.mp3",
+        ]
+        # Only the job's own folder, in the tool's bucket: the course's clips were copied to the public one.
+        paginate = self.s3.get_paginator.return_value.paginate
+        paginate.assert_called_once_with(Bucket="private-bucket", Prefix=f"{folder}/")
+        assert self.s3.copy_object.call_args.kwargs["Bucket"] == "public-assets"
+        job.refresh_from_db()
+        assert (job.results, job.speaker_groups, job.recording_kept) == ({}, [], False)
+        assert len(job.course_sections) == 2
+
+    def test_files_that_could_not_be_deleted_are_deleted_when_the_service_calls_again(self):
+        job = self.make_job(status="writing_course")
+        self.files_in_folder(job, "0-original/teaching.mp3")
+        self.s3.delete_objects.side_effect = ClientError({"Error": {"Code": "500"}}, "DeleteObjects")
+
+        response = self.write(job)
+
+        assert (response.status_code, response.data["status"]) == (200, "course_ready")  # the course is fine
+        job.refresh_from_db()
+        assert job.results  # still on record, so they are deleted next time
+
+        self.s3.delete_objects.side_effect = None
+        assert self.write(job).data["status"] == "course_ready"
+        job.refresh_from_db()
+        assert job.results == {}
+        assert self.s3.delete_objects.call_count == 2
+
+    def test_files_s3_refuses_to_delete_stay_on_record(self):
+        # S3 answers 200 and lists the files it kept, e.g. when Studio's key may not delete.
+        job = self.make_job(status="writing_course")
+        self.files_in_folder(job, "0-original/teaching.mp3")
+        self.s3.delete_objects.return_value = {
+            "Errors": [{"Key": f"{services.job_folder(job)}/0-original/teaching.mp3", "Code": "AccessDenied"}]
+        }
+
+        assert self.write(job).data["status"] == "course_ready"
+        job.refresh_from_db()
+        assert job.results  # so the command tries again
+
+    def test_a_failed_write_keeps_the_files_for_retry(self):
+        job = self.make_job(status="writing_course")
+        with mock.patch("course_from_recording.views_service.write_course", side_effect=RuntimeError("boom")):
+            assert self.write(job).data["status"] == "failed"
+        self.s3.delete_objects.assert_not_called()
+        job.refresh_from_db()
+        assert job.results
+
     def test_a_failed_page_removes_everything_written(self):
         job = self.make_job(status="writing_course")
         real = course_builder._create_component  # pylint: disable=protected-access
@@ -688,3 +759,56 @@ def test_draft_fixture_is_valid():
 
     serializer = CourseDraftSerializer(data=deepcopy(a_draft()))
     assert serializer.is_valid(), serializer.errors
+
+
+class DeleteFinishedRecordingFilesTest(CourseDraftTestCase):
+    """The delete_finished_recording_files command."""
+
+    def run_command(self, *args):
+        out = io.StringIO()
+        call_command("delete_finished_recording_files", *args, stdout=out)
+        return out.getvalue()
+
+    def listed_folders(self):
+        return sorted(
+            call.kwargs["Prefix"] for call in self.s3.get_paginator.return_value.paginate.call_args_list
+        )
+
+    def test_deletes_the_files_of_finished_recordings_only(self):
+        finished = self.make_job(status="course_ready")
+        already_done = self.make_job(status="course_ready", results={})
+        in_progress = self.make_job(status="course_draft_ready")
+        self.s3.get_paginator.return_value.paginate.return_value = [{"Contents": [{"Key": "some/file.mp3"}]}]
+
+        output = self.run_command()
+
+        assert self.listed_folders() == [f"{services.job_folder(finished)}/"]
+        assert "Deleted the files of 1 finished recordings." in output
+        for job, results in ((finished, {}), (already_done, {}), (in_progress, in_progress.results)):
+            job.refresh_from_db()
+            assert job.results == results
+
+    def test_dry_run_deletes_nothing(self):
+        job = self.make_job(status="course_ready")
+
+        output = self.run_command("--dry-run")
+
+        assert services.job_folder(job) in output
+        self.s3.delete_objects.assert_not_called()
+        job.refresh_from_db()
+        assert job.results
+
+    def test_folders_it_could_not_delete_fail_the_command_and_stay_on_record(self):
+        job = self.make_job(status="course_ready")
+        self.s3.get_paginator.return_value.paginate.return_value = [{"Contents": [{"Key": "some/file.mp3"}]}]
+        self.s3.delete_objects.return_value = {"Errors": [{"Key": "some/file.mp3", "Code": "AccessDenied"}]}
+
+        with self.assertRaises(CommandError):
+            self.run_command()
+        job.refresh_from_db()
+        assert job.results
+
+    def test_nothing_to_do(self):
+        self.make_job(status="course_ready", results={})
+        assert "No finished recordings have files left." in self.run_command()
+        self.s3.get_paginator.assert_not_called()

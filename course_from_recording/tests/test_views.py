@@ -432,6 +432,16 @@ class StudioJobsAPITest(ModuleStoreTestCase):
         assert self.start_over(job).status_code == 409
         self.s3.delete_objects.assert_not_called()
 
+    def test_a_finished_course_has_no_recording_left_to_keep(self):
+        # Its files were deleted when the course was written.
+        job = self.make_job(status="course_ready")
+        assert self.start_over(job).status_code == 409
+        self.s3.delete_objects.assert_not_called()
+        job.refresh_from_db()
+        assert job.status == "course_ready"
+
+        assert self.start_over(job, keep_recording=False).status_code == 200
+
     def test_no_start_over_while_the_recording_is_uploading(self):
         # The upload could land after the files were deleted, and stay in S3 for good.
         job = self.make_job(status="uploading")
@@ -440,6 +450,16 @@ class StudioJobsAPITest(ModuleStoreTestCase):
         self.s3.delete_objects.assert_not_called()
         job.refresh_from_db()
         assert job.status == "uploading"
+
+    def test_start_over_when_s3_keeps_some_files_says_so(self):
+        # S3 answers 200 and lists the files it could not delete.
+        job = self.make_job(status="cleaning")
+        self.files_in_folder(job, "job.json")
+        self.s3.delete_objects.return_value = {"Errors": [{"Key": "job.json", "Code": "AccessDenied"}]}
+
+        assert self.start_over(job).status_code == 503
+        job.refresh_from_db()
+        assert job.status == "cancelled"
 
     def test_start_over_when_s3_fails_still_stops_the_job(self):
         job = self.make_job(status="cleaning")
