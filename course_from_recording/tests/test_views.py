@@ -15,8 +15,9 @@ from common.djangoapps.student.tests.factories import UserFactory
 from course_from_recording import services, views
 from course_from_recording.models import RecordingJob
 from course_from_recording.tests import views_outside_transactions
+from xmodule.modulestore.django import modulestore
 from xmodule.modulestore.tests.django_utils import ModuleStoreTestCase
-from xmodule.modulestore.tests.factories import CourseFactory
+from xmodule.modulestore.tests.factories import BlockFactory, CourseFactory
 
 CONFIG = {
     "REDIS_URL": "redis://redis:6379/3",
@@ -205,6 +206,23 @@ class StudioJobsAPITest(ModuleStoreTestCase):
 
         response = self.client.get(url, {"course_id": str(self.course.id)})
         assert response.data["job"]["id"] == str(newer.id)
+
+    def test_a_finished_job_says_where_its_sections_are_today(self):
+        kept = BlockFactory.create(parent=self.course, category="chapter", display_name="Kept")
+        deleted = BlockFactory.create(parent=self.course, category="chapter", display_name="Deleted")
+        job = self.make_job(status="course_ready", course_sections=[str(deleted.location), str(kept.location)])
+        modulestore().delete_item(deleted.location, self.user.id)
+
+        response = self.client.get(reverse("course_from_recording:job", kwargs={"job_id": job.id}))
+
+        assert response.data["job"]["section_numbers"] == [None, 1]
+
+    def test_only_a_finished_job_looks_at_the_outline(self):
+        job = self.make_job(status="writing_course")
+        with mock.patch("course_from_recording.views.outline.section_numbers") as numbers:
+            response = self.client.get(reverse("course_from_recording:job", kwargs={"job_id": job.id}))
+        assert response.data["job"]["section_numbers"] is None
+        numbers.assert_not_called()
 
     def test_job_lists_download_links_for_its_outputs(self):
         job = self.make_job(status="transcript_ready", results={"transcript": "3-transcript/transcript.txt"})

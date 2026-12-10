@@ -110,6 +110,12 @@ def serialize_job(job):
         "course_draft": job.course_draft,
         "course_approved": job.course_approved_at is not None,
         "course_sections": job.course_sections,
+        # Only once written: the author may have moved or deleted these sections in Studio since.
+        "section_numbers": (
+            outline.section_numbers(job.course_id, job.course_sections)
+            if job.status == RecordingJob.Status.COURSE_READY and job.course_sections
+            else None
+        ),
         "course_context": job.course_context,
         "created": job.created.isoformat(),
         "modified": job.modified.isoformat(),

@@ -7,6 +7,9 @@ Taken when the author asks for a suggestion (views.JobSuggestCourseView) and kep
 the service puts it in the AI's prompts. An empty course gives {}, and so does a course that can't be read: the
 suggestion is then made as for a new course, which is no worse than before.
 
+section_numbers(course_key, locators) -> [3, None, ...]: where sections a job wrote are in the outline today, for
+the tool page's "Course ready" screen (the author may have moved or deleted them in Studio since).
+
 A lesson's summary is the text of its "Key points" page when the recording tool wrote it, else of its first
 text component, cut short. The whole is kept small: every title stays, and if it is still too long the summaries
 of the earliest sections go first, since the AI continues from the end.
@@ -15,6 +18,8 @@ of the earliest sections go first, since the AI continues from the end.
 import logging
 import re
 
+from opaque_keys import InvalidKeyError
+from opaque_keys.edx.keys import UsageKey
 from xmodule.modulestore.django import modulestore
 
 from .course import LABELS
@@ -94,3 +99,25 @@ def course_so_far(course_key):
         for lesson in section["lessons"]:
             lesson["summary"] = ""
     return {"course_name": course.display_name_with_default, "sections": sections}
+
+
+def section_numbers(course_key, locators):
+    """
+    Where each of these sections is in the course outline today: its number (1 for the first section), or None
+    for one deleted since. Matched by block id, which stays the same however the key is written. None as a
+    whole when the course can't be read.
+    """
+    try:
+        course = modulestore().get_course(course_key, depth=0)
+        order = {child.block_id: number for number, child in enumerate(course.children, start=1)}
+    except Exception:  # pylint: disable=broad-except
+        log.exception("Could not read the outline of course %s for a recording job", course_key)
+        return None
+
+    def number(locator):
+        try:
+            return order.get(UsageKey.from_string(locator).block_id)
+        except InvalidKeyError:
+            return None
+
+    return [number(locator) for locator in locators]
