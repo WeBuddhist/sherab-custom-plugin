@@ -9,7 +9,7 @@ from xmodule.modulestore.tests.django_utils import ModuleStoreTestCase
 from xmodule.modulestore.tests.factories import BlockFactory, CourseFactory
 
 from course_from_recording import outline
-from course_from_recording.course import LABELS
+from course_from_recording.course import LABELS, OLD_LABELS
 
 
 class CourseSoFarTest(ModuleStoreTestCase):
@@ -52,6 +52,13 @@ class CourseSoFarTest(ModuleStoreTestCase):
                 {"title": "Empty section", "lessons": []},
             ],
         }
+
+    def test_a_lesson_written_with_the_old_heading_reads_the_same(self):
+        self.section("༡། ཐོག་མ།", [("སྐྱབས་འགྲོ།", [
+            (LABELS["key_points"], f"<h3>{OLD_LABELS['summary'][0]}</h3><p>སྐྱབས་འགྲོའི་ནང་དོན།</p>"),
+        ])])
+        lesson = outline.course_so_far(self.course.id)["sections"][0]["lessons"][0]
+        assert lesson["summary"] == "སྐྱབས་འགྲོའི་ནང་དོན།"
 
     def test_a_long_summary_is_cut(self):
         self.section("ཀ", [("ཁ", [("Page", "<p>" + "a" * 1000 + "</p>")])])

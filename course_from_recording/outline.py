@@ -22,7 +22,7 @@ from opaque_keys import InvalidKeyError
 from opaque_keys.edx.keys import UsageKey
 from xmodule.modulestore.django import modulestore
 
-from .course import LABELS
+from .course import LABELS, OLD_LABELS
 
 log = logging.getLogger(__name__)
 
@@ -58,8 +58,11 @@ def lesson_summary(subsection):
     for unit in key_points + units:
         text = _text_of(unit)
         if text:
-            # The tool's "Key points" page starts with its "Summary" heading.
-            text = text.removeprefix(LABELS["summary"]).strip()
+            # The tool's "Key points" page starts with its main content's heading (or the one it had before).
+            for heading in (LABELS["summary"], *OLD_LABELS["summary"]):
+                if text.startswith(heading):
+                    text = text.removeprefix(heading).strip()
+                    break
             return _cut(text, SUMMARY_CHARS)
     return ""
 

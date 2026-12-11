@@ -193,10 +193,14 @@ class JobsView(AuthorAPIView):
         if not has_course_author_access(request.user, course_key):
             return forbidden_response()
         job = RecordingJob.objects.filter(course_id=course_key).first()
-        # The upload limit too, so the tool page checks a file against the same limit Studio does.
-        return Response(
-            {"job": serialize_job(job) if job else None, "max_upload_mb": settings.COURSE_FROM_RECORDING_MAX_UPLOAD_MB}
-        )
+        # The course's name, for the tool page's heading, and the upload limit, so the page checks a file against
+        # the same limit Studio does.
+        course = modulestore().get_course(course_key)
+        return Response({
+            "job": serialize_job(job) if job else None,
+            "course_name": course.display_name_with_default if course else None,
+            "max_upload_mb": settings.COURSE_FROM_RECORDING_MAX_UPLOAD_MB,
+        })
 
     def post(self, request):
         serializer = JobCreateSerializer(data=request.data)
