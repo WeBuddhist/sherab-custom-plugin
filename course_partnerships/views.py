@@ -57,7 +57,13 @@ class PartnerDetailView(View):
             raise Http404
 
         centers = Center.objects.filter(partner=partner)
-        category_ids = CourseOverview.objects.filter(enhancedcourse__partner=partner).values_list(
+        # Only courses whose "Course Visibility In Catalog" is "both" (and not
+        # staff-only) are listed, the same rule as the homepage endpoints below.
+        category_ids = CourseOverview.objects.filter(
+            enhancedcourse__partner=partner,
+            catalog_visibility=CATALOG_VISIBILITY_CATALOG_AND_ABOUT,
+            visible_to_staff_only=False,
+        ).values_list(
             "enhancedcourse__category", flat=True
         )
         categories = (
@@ -65,7 +71,11 @@ class PartnerDetailView(View):
             .annotate(num_courses=Count("enhancedcourse"))
             .filter(num_courses__gt=0)
         )
-        partner_courses = CourseOverview.objects.filter(enhancedcourse__partner=partner).order_by(
+        partner_courses = CourseOverview.objects.filter(
+            enhancedcourse__partner=partner,
+            catalog_visibility=CATALOG_VISIBILITY_CATALOG_AND_ABOUT,
+            visible_to_staff_only=False,
+        ).order_by(
             "enhancedcourse__display_order", "display_name", "id"
         )
         course_creators = CourseCreator.objects.filter(partner=partner)
@@ -95,7 +105,11 @@ class CenterDetailView(View):
         except Exception as e:
             raise Http404
 
-        category_ids = CourseOverview.objects.filter(enhancedcourse__partner=partner).values_list(
+        category_ids = CourseOverview.objects.filter(
+            enhancedcourse__partner=partner,
+            catalog_visibility=CATALOG_VISIBILITY_CATALOG_AND_ABOUT,
+            visible_to_staff_only=False,
+        ).values_list(
             "enhancedcourse__category", flat=True
         )
         categories = (
