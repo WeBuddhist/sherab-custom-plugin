@@ -1,11 +1,12 @@
 """
-Lessons of the draft written again by the AI: two neighbouring lessons combined into one, or one lesson split in
-two at a line of its transcript.
+Lessons of the draft written again by the AI: two neighbouring lessons combined into one, one lesson split in two
+at a line of its transcript, or the line between two neighbouring lessons moved.
 
-The author asks (views.JobCombineLessonsView, views.JobSplitLessonView). Studio works out the new lessons' places
-in the recording (``parts``), keeps the request on the job (``lesson_rewrite``) and puts the job on the service's
-queue; the job stays at course_draft_ready, so the author goes on shaping the rest. The service asks the AI to
-write each part from the teacher's words in it, and sends them back (views_service.ServiceRewrittenLessonsView).
+The author asks (views.JobCombineLessonsView, views.JobSplitLessonView, views.JobMoveLineView). Studio works out
+the new lessons' places in the recording (``parts``), keeps the request on the job (``lesson_rewrite``) and puts
+the job on the service's queue; the job stays at course_draft_ready, so the author goes on shaping the rest. The
+service asks the AI to write each part from the teacher's words in it, and sends them back
+(views_service.ServiceRewrittenLessonsView).
 Studio keeps them with the request; the author's page puts them in place of the lessons they replace and saves
 the draft, and from then the request is "applied". The page keeps what they replaced, so the author can undo.
 
@@ -14,7 +15,7 @@ The draft check (``lessons_fit``) then has to know which lessons may stand in th
 follow each other with nothing left out: each starts on the line after the one before it ends, from the first
 suggested lesson's first line to the last one's last line.
 
-    lesson_rewrite = {"id", "kind": "combine" | "split", "lessons": [ids replaced], "originals": [them],
+    lesson_rewrite = {"id", "kind": "combine" | "split" | "move", "lessons": [ids replaced], "originals": [them],
                       "parts": [where each new lesson is], "state", "error", "result": [new lessons], "started"}
     state: "writing" -> "done" (written) -> "applied" (in the saved draft), or "failed"
 """
@@ -29,7 +30,9 @@ from django.utils.translation import gettext as _
 from .serializers import draft_lessons
 
 WRITING, DONE, APPLIED, FAILED = "writing", "done", "applied", "failed"
-COMBINE, SPLIT = "combine", "split"
+COMBINE, SPLIT, MOVE = "combine", "split", "move"
+# What the AI writes for a lesson, and "Reset to SherabAI's suggestion" puts back.
+TEXT_FIELDS = ("title", "summary", "key_points", "mcq", "reflection")
 
 # Far longer than the AI takes; after it, a request still "writing" (e.g. the service stopped) has failed, so
 # the author isn't kept from creating the course for good.
@@ -125,23 +128,40 @@ def combined_part(first, second):
     return part("c", first["first_line"], second["last_line"], first["start"], second["end"])
 
 
-def split_parts(lesson, line, lines, edits):
+def _cut(first, second, line, lines, edits):
     """
-    The two halves of ``lesson`` if it is split before transcript line ``line``, or None if it can't be: the line
-    must be inside the lesson, after its first, and one the teacher says (so each half has the teacher's words).
+    The two lessons over ``first``'s start to ``second``'s end (the same lesson, for a split) when the second starts
+    at transcript line ``line``; or None if it can't: the line must be after the first's first line, no later than
+    the second's last, and one the teacher says (so each part has the teacher's words).
     """
-    if not lesson["first_line"] < line <= lesson["last_line"] or line >= len(lines):
+    if not first["first_line"] < line <= second["last_line"] or line >= len(lines):
         return None
     said = lines[line]
     if said.get("speaker") != "teacher" or not (edits.get(str(line)) or said.get("text") or "").strip():
         return None
     at = round(float(said["start"]), 2)
-    if not lesson["start"] < at < lesson["end"]:
+    if not first["start"] < at < second["end"]:
         return None
     return [
-        part("p", lesson["first_line"], line - 1, lesson["start"], at),
-        part("p", line, lesson["last_line"], at, lesson["end"]),
+        part("p", first["first_line"], line - 1, first["start"], at),
+        part("p", line, second["last_line"], at, second["end"]),
     ]
+
+
+def split_parts(lesson, line, lines, edits):
+    """The two halves of ``lesson`` if it is split before transcript line ``line``, or None if it can't be."""
+    return _cut(lesson, lesson, line, lines, edits)
+
+
+def moved_parts(first, second, line, lines, edits):
+    """
+    Two neighbouring lessons with the line between them moved, so the second starts at transcript line ``line``
+    (earlier, taking the first's last lines, or later, giving its own first lines to the first); or None if it
+    can't be, or if the line is where the second already starts.
+    """
+    if line == second["first_line"]:
+        return None
+    return _cut(first, second, line, lines, edits)
 
 
 def start(job, draft, kind, originals, parts, line=None):
@@ -170,10 +190,27 @@ def finish(job, contents):
     """
     result = [{**content, **place, "include": True} for content, place in zip(contents, job.lesson_rewrite["parts"])]
     made = dict(job.rewritten_lessons.get("made", {}))
-    for lesson in result:
-        made[lesson["id"]] = {"span": span(lesson)}
+    for lesson, content in zip(result, contents):
+        # Its text too, for "Reset to SherabAI's suggestion" on it later (suggested_texts).
+        made[lesson["id"]] = {"span": span(lesson), "text": dict(content)}
     job.rewritten_lessons = {**job.rewritten_lessons, "made": made}
     job.lesson_rewrite = {**job.lesson_rewrite, "state": DONE, "result": result}
+
+
+def suggested_texts(job):
+    """
+    What the AI wrote for each lesson it wrote again, [{id, text: {title, summary, key_points, mcq, reflection}}],
+    for the author's page to reset that lesson to; the first suggestion has the others' text. A list, not keyed by
+    id: the page turns keys into camelCase, which would change ids such as "c0-5".
+    """
+    texts = {}
+    # The latest request's lessons keep their text with it (also for lessons written before the text was kept).
+    for lesson in (job.lesson_rewrite or {}).get("result") or []:
+        texts[lesson["id"]] = {key: lesson[key] for key in TEXT_FIELDS if key in lesson}
+    for lesson_id, item in (job.rewritten_lessons or {}).get("made", {}).items():
+        if item.get("text"):
+            texts[lesson_id] = item["text"]
+    return [{"id": lesson_id, "text": text} for lesson_id, text in texts.items()]
 
 
 def fail(job, message):

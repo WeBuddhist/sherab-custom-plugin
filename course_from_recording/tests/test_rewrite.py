@@ -138,6 +138,8 @@ class AuthorCombineTest(CombineTestCase):
     def test_the_combined_lesson_goes_in_and_can_be_undone(self):
         job = self.make_job()
         lesson = self.written(job)
+        # Its text is kept, for the page to reset it to later.
+        assert self.call("job", job, "get").data["job"]["rewritten_texts"] == [{"id": "c0-5", "text": WRITTEN}]
 
         assert self.call("job", job, "get").data["job"]["lesson_rewrite"]["state"] == "done"
         assert lesson["id"] == "c0-5"
@@ -278,6 +280,51 @@ class AuthorSplitTest(CombineTestCase):
             (0, 3), (4, 5)]
         draft["sections"][0]["lessons"] = [first, second]
         assert self.call("job-course-draft", job, "put", draft).status_code == 200
+
+
+class AuthorMoveLineTest(CombineTestCase):
+    """The transcript (test_course_draft.TRANSCRIPT): the teacher says lines 0, 2, 3, 4 and 6."""
+
+    def move(self, job, lesson_id, line, draft=None):
+        return self.call("job-move-line", job, body={"lesson": lesson_id, "line": line,
+                                                     "course_draft": draft or both_kept()})
+
+    def test_the_next_lesson_starts_earlier(self):
+        job = self.make_job()  # s1-l1 is lines 0-3, s1-l2 lines 4-5
+
+        assert self.move(job, "s1-l1", 3).status_code == 200
+
+        job.refresh_from_db()
+        assert (job.lesson_rewrite["kind"], job.lesson_rewrite["lessons"]) == ("move", ["s1-l1", "s1-l2"])
+        assert [(p["id"], p["first_line"], p["last_line"], p["start"], p["end"])
+                for p in job.lesson_rewrite["parts"]] == [("p0-2", 0, 2, 0.0, 30.0), ("p3-5", 3, 5, 30.0, 70.0)]
+        self.redis.lpush.assert_called_once_with("studio_tool_service:jobs:quick", f"course_from_recording:{job.id}")
+
+    def test_the_next_lesson_starts_later_and_the_draft_takes_the_two(self):
+        draft = both_kept()
+        first, second = draft["sections"][0]["lessons"]
+        first.update(last_line=1, end=20.0)
+        second.update(first_line=2, start=20.0)
+        job = self.make_job(course_draft=draft)
+
+        assert self.move(job, "s1-l1", 3, draft).status_code == 200
+        job.refresh_from_db()
+        assert [(p["first_line"], p["last_line"]) for p in job.lesson_rewrite["parts"]] == [(0, 2), (3, 5)]
+        assert self.answer(job, id=job.lesson_rewrite["id"], lessons=[WRITTEN, WRITTEN]).status_code == 200
+        job.refresh_from_db()
+        moved = draft.copy()
+        moved["sections"] = [dict(section) for section in draft["sections"]]
+        moved["sections"][0]["lessons"] = job.lesson_rewrite["result"]
+        assert self.call("job-course-draft", job, "put", moved).status_code == 200
+
+    def test_only_to_another_line_the_teacher_says_between_two_kept_neighbours(self):
+        job = self.make_job()
+        assert self.move(job, "s1-l1", 4).status_code == 400  # where the next one starts already
+        assert self.move(job, "s1-l1", 5).status_code == 400  # the translator's line
+        assert self.move(job, "s1-l1", 6).status_code == 400  # past the next lesson
+        assert self.move(job, "s2-l1", 7).status_code == 400  # the last lesson of its section: no next one
+        assert self.move(job, "s1-l1", 3, a_draft()).status_code == 400  # the next one is switched off
+        self.redis.lpush.assert_not_called()
 
 
 class RewriteSafetyTest(CombineTestCase):

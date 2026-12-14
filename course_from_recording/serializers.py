@@ -231,6 +231,10 @@ class SplitLessonSerializer(serializers.Serializer):
     course_draft = CourseDraftSerializer()
 
 
+class MoveLineSerializer(SplitLessonSerializer):
+    """The author asks to move the line between a lesson and the next one, so the next starts at ``line``."""
+
+
 class RewrittenLessonsSerializer(serializers.Serializer):
     """The service's answer to a request to write lessons again: the lessons it wrote, or why it couldn't."""
 

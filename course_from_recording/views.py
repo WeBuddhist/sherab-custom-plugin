@@ -17,6 +17,8 @@ Studio API for the "From a teaching recording" tool, used by the studio-extensio
     PUT  api/course-from-recording/v1/jobs/<id>/course-draft/ -> save the author's changes to the draft course
     POST api/course-from-recording/v1/jobs/<id>/combine/      -> ask the AI to write two neighbouring lessons as one
     POST api/course-from-recording/v1/jobs/<id>/split/        -> ask the AI to write a lesson as two, split at a line
+    POST api/course-from-recording/v1/jobs/<id>/move-line/    -> ask the AI to write two lessons again, the line
+                                                                 between them moved
     POST api/course-from-recording/v1/jobs/<id>/rewrite-seen/ -> the author's page has put the lessons written in
     POST api/course-from-recording/v1/jobs/<id>/build/        -> the teacher has reviewed it: cut the audio and
                                                                  write the course
@@ -52,6 +54,7 @@ from .serializers import (
     CombineLessonsSerializer,
     CourseDraftSerializer,
     JobCreateSerializer,
+    MoveLineSerializer,
     ReuseRecordingSerializer,
     SpeakerLabelsSerializer,
     SplitLessonSerializer,
@@ -141,6 +144,8 @@ def serialize_job(job):
         "lesson_rewrite": rewrite.for_author(job),
         # Which save of the draft this is: the page sends it back with its next change (stale_draft_response).
         "draft_revision": job.draft_revision,
+        # What SherabAI wrote for the lessons it wrote again, to reset one to (the rest are in course_suggestion).
+        "rewritten_texts": rewrite.suggested_texts(job),
         "created": job.created.isoformat(),
         "modified": job.modified.isoformat(),
     }
@@ -529,9 +534,20 @@ class JobCourseDraftView(AuthorAPIView):
         return Response({"course_draft": job.course_draft, "draft_revision": job.draft_revision})
 
 
+def transcript_of(job):
+    """The job's transcript (3-transcript/transcript.json), or a 503 Response if it can't be read just now."""
+    try:
+        return services.read_json(job, job.results["transcript_json"])
+    except (KeyError, ValueError, BotoCoreError, ClientError):
+        log.exception("Could not read the transcript of recording job %s", job.id)
+        return Response({"error": _("The transcript could not be read. Try again in a few minutes.")},
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+
 class LessonRewriteView(AuthorAPIView):
     """
-    Lessons written again by the AI from the teacher's words in them: two combined into one, or one split in two.
+    Lessons written again by the AI from the teacher's words in them: two combined into one, one split in two, or
+    two with the line between them moved.
     Saves the author's latest draft with the request, then queues the job; the job stays waiting for the author
     meanwhile, and the result comes back on the job (``lesson_rewrite``). One request at a time.
     """
@@ -627,12 +643,9 @@ class JobSplitLessonView(LessonRewriteView):
                     count=MAX_SECTION_LESSONS)},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        try:
-            lines = services.read_json(job, job.results["transcript_json"])
-        except (KeyError, ValueError, BotoCoreError, ClientError):
-            log.exception("Could not read the transcript of recording job %s", job.id)
-            return Response({"error": _("The transcript could not be read. Try again in a few minutes.")},
-                            status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        lines = transcript_of(job)
+        if isinstance(lines, Response):
+            return lines
         parts = rewrite.split_parts(lesson, data["line"], lines, job.transcript_edits or {})
         if parts is None:
             return Response(
@@ -640,6 +653,37 @@ class JobSplitLessonView(LessonRewriteView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         return {"kind": rewrite.SPLIT, "originals": [lesson], "parts": parts, "line": data["line"]}
+
+
+class JobMoveLineView(LessonRewriteView):
+    """
+    The line between a kept lesson and the next one in its section, both kept, moved to another line the teacher
+    says, in either of them; both are written again from their new lines.
+    """
+
+    serializer_class = MoveLineSerializer
+
+    def what(self, job, draft, data):
+        lesson = rewrite.find(draft, data["lesson"])
+        section = rewrite.section_of(draft, data["lesson"]) if lesson else None
+        ids = [item["id"] for item in section["lessons"]] if section else []
+        at = ids.index(lesson["id"]) if lesson else -1
+        pair = (lesson, section["lessons"][at + 1]) if section and at + 1 < len(ids) else None
+        if pair is None or not all(item["include"] for item in pair):
+            return Response(
+                {"error": _("The line can only be moved between two lessons side by side in one section, both kept.")},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        lines = transcript_of(job)
+        if isinstance(lines, Response):
+            return lines
+        parts = rewrite.moved_parts(*pair, data["line"], lines, job.transcript_edits or {})
+        if parts is None:
+            return Response(
+                {"error": _("Move the line to another line the teacher says, leaving each lesson some of its words.")},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return {"kind": rewrite.MOVE, "originals": list(pair), "parts": parts, "line": data["line"]}
 
 
 class JobRewriteSeenView(AuthorAPIView):

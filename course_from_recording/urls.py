@@ -10,6 +10,7 @@ from django.urls import path
 from .views import (
     JobBuildCourseView,
     JobCombineLessonsView,
+    JobMoveLineView,
     JobRewriteSeenView,
     JobSplitLessonView,
     JobCourseDraftView,
@@ -58,6 +59,9 @@ urlpatterns = [
         "api/course-from-recording/v1/jobs/<uuid:job_id>/combine/", JobCombineLessonsView.as_view(), name="job-combine"
     ),
     path("api/course-from-recording/v1/jobs/<uuid:job_id>/split/", JobSplitLessonView.as_view(), name="job-split"),
+    path(
+        "api/course-from-recording/v1/jobs/<uuid:job_id>/move-line/", JobMoveLineView.as_view(), name="job-move-line"
+    ),
     path(
         "api/course-from-recording/v1/jobs/<uuid:job_id>/rewrite-seen/",
         JobRewriteSeenView.as_view(),
