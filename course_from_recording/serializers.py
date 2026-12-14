@@ -129,24 +129,29 @@ class MultipleChoiceSerializer(serializers.Serializer):
         return {**attrs, "options": options}
 
 
-class LessonSerializer(serializers.Serializer):
+class LessonContentSerializer(serializers.Serializer):
+    """What the AI writes for a lesson: its title, summary, key points and questions."""
+
+    title = serializers.CharField(max_length=255)
+    summary = serializers.CharField(max_length=5000, allow_blank=True)
+    key_points = serializers.ListField(child=serializers.CharField(max_length=1000), max_length=10)
+    mcq = MultipleChoiceSerializer(many=True, max_length=10)
+    reflection = serializers.ListField(child=serializers.CharField(max_length=1000), max_length=10)
+
+
+class LessonSerializer(LessonContentSerializer):
     """
     One lesson (a subsection in the course). ``first_line``/``last_line`` are line numbers in the
     service's 3-transcript/transcript.json (the same numbers as transcript_edits); start/end are seconds.
     """
 
     id = serializers.CharField(max_length=32)
-    title = serializers.CharField(max_length=255)
     include = serializers.BooleanField(default=True)
     first_line = serializers.IntegerField(min_value=0)
     last_line = serializers.IntegerField(min_value=0)
     start = serializers.FloatField(min_value=0)
     end = serializers.FloatField(min_value=0)
     minutes = serializers.FloatField(min_value=0)
-    summary = serializers.CharField(max_length=5000, allow_blank=True)
-    key_points = serializers.ListField(child=serializers.CharField(max_length=1000), max_length=10)
-    mcq = MultipleChoiceSerializer(many=True, max_length=10)
-    reflection = serializers.ListField(child=serializers.CharField(max_length=1000), max_length=10)
 
     def validate(self, attrs):
         if attrs["first_line"] > attrs["last_line"] or attrs["start"] >= attrs["end"]:
@@ -193,22 +198,50 @@ class CourseDraftSerializer(serializers.Serializer):
         return attrs
 
 
-def draft_structure(draft):
-    """What the author may not change: the sections and lessons, their ids and where each lesson is."""
+def draft_lessons(draft):
+    """
+    What the author may not change: the lessons, in the order of the teaching, with their ids and where each is
+    in the recording. Which section each lesson is in may change: the author may start a new section at a
+    lesson, merge two sections, or move a lesson across the line between two neighbouring sections.
+    """
     return [
-        (
-            section["id"],
-            [
-                (lesson["id"], lesson["first_line"], lesson["last_line"], lesson["start"], lesson["end"])
-                for lesson in section["lessons"]
-            ],
-        )
+        (lesson["id"], lesson["first_line"], lesson["last_line"], lesson["start"], lesson["end"])
         for section in draft.get("sections", [])
+        for lesson in section["lessons"]
     ]
 
 
 def included_lessons(draft):
     return [lesson for section in draft.get("sections", []) for lesson in section["lessons"] if lesson["include"]]
+
+
+class CombineLessonsSerializer(serializers.Serializer):
+    """The author asks to combine two neighbouring lessons, with the draft as their page has it now."""
+
+    lessons = serializers.ListField(child=serializers.CharField(max_length=32), min_length=2, max_length=2)
+    course_draft = CourseDraftSerializer()
+
+
+class SplitLessonSerializer(serializers.Serializer):
+    """The author asks to split a lesson in two before a line of its transcript, with the draft as their page has
+    it now."""
+
+    lesson = serializers.CharField(max_length=32)
+    line = serializers.IntegerField(min_value=1)
+    course_draft = CourseDraftSerializer()
+
+
+class RewrittenLessonsSerializer(serializers.Serializer):
+    """The service's answer to a request to write lessons again: the lessons it wrote, or why it couldn't."""
+
+    id = serializers.CharField(max_length=64)
+    lessons = LessonContentSerializer(many=True, required=False, min_length=1, max_length=2)
+    error = serializers.CharField(max_length=1000, required=False)
+
+    def validate(self, attrs):
+        if ("lessons" in attrs) == ("error" in attrs):
+            raise serializers.ValidationError(_("Send either the lessons written or an error."))
+        return attrs
 
 
 class BuildCourseSerializer(serializers.Serializer):

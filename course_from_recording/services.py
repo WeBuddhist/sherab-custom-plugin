@@ -263,6 +263,11 @@ def move_recording(from_job, to_job):
         raise
 
 
-def enqueue(job):
-    """Put the job on the studio tool service's queue. Raises redis.RedisError if Redis is down."""
-    redis_client().lpush(tool_settings()["QUEUE"], f"{TOOL}:{job.id}")
+def enqueue(job, quick=False):
+    """
+    Put the job on the studio tool service's queue. Raises redis.RedisError if Redis is down. ``quick``: on the
+    queue for short requests (lessons written again), which the service takes alongside the long steps, so they
+    never wait behind a recording being transcribed.
+    """
+    queue = tool_settings()["QUEUE"]
+    redis_client().lpush(f"{queue}:quick" if quick else queue, f"{TOOL}:{job.id}")

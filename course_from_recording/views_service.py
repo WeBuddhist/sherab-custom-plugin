@@ -4,6 +4,8 @@ API for the studio tool service (the background container), not for browsers.
     GET   api/course-from-recording/v1/service/jobs/<id>/  -> what the service needs to run the job
     PATCH api/course-from-recording/v1/service/jobs/<id>/  -> a progress report: status, progress, results...
     POST  api/course-from-recording/v1/service/jobs/<id>/course/ -> the lesson clips are cut: write the course
+    POST  api/course-from-recording/v1/service/jobs/<id>/rewritten/ -> lessons the author asked to combine or
+                                                                      split, written again (or why they couldn't be)
 
 The service takes only a job id from the Redis queue and reads everything else
 here, so an entry nobody created through the Studio API leads nowhere. Every
@@ -25,10 +27,10 @@ from rest_framework.permissions import BasePermission
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from . import services
+from . import rewrite, services
 from .course import CourseWriteError, delete_working_files, write_course
 from .models import ACTIVE_STATUSES, RecordingJob
-from .serializers import CourseAudioSerializer, ServiceUpdateSerializer
+from .serializers import CourseAudioSerializer, RewrittenLessonsSerializer, ServiceUpdateSerializer
 
 log = logging.getLogger(__name__)
 
@@ -80,6 +82,8 @@ class ServiceJobView(APIView):
                 "course_approved": job.course_approved_at is not None,
                 # What the course already had when the suggestion was asked for, for the AI to continue it.
                 "course_context": job.course_context,
+                # Lessons the author asked to combine or split, while they wait for it (else None).
+                "lesson_rewrite": rewrite.for_service(job),
             }
         )
 
@@ -225,3 +229,43 @@ class ServiceCourseView(APIView):
                 job.error = message
                 job.save(update_fields=["status", "error", "modified"])
         return Response({"status": job.status, "error": message})
+
+
+class ServiceRewrittenLessonsView(APIView):
+    """
+    The service's answer to the author's request to combine or split lessons: the lessons the AI wrote (one per
+    part, in order), or the reason it couldn't. Studio keeps them with the request; the author's page puts them in
+    the draft. An answer to a request that is no longer waiting (the author started over, or it took too long) gets
+    409.
+    """
+
+    authentication_classes = ()
+    permission_classes = (HasServiceToken,)
+
+    @transaction.atomic
+    def post(self, request, job_id):
+        job = RecordingJob.objects.select_for_update().filter(id=job_id).first()
+        if job is None:
+            return Response({"error": _("Job not found.")}, status=status.HTTP_404_NOT_FOUND)
+        serializer = RewrittenLessonsSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        if (
+            job.status != RecordingJob.Status.COURSE_DRAFT_READY
+            or not rewrite.is_writing(job)
+            or job.lesson_rewrite["id"] != data["id"]
+        ):
+            return Response(
+                {"error": _("These lessons are no longer waiting to be written."), "status": job.status},
+                status=status.HTTP_409_CONFLICT,
+            )
+        if "lessons" in data:
+            if len(data["lessons"]) != len(job.lesson_rewrite["parts"]):
+                return Response(
+                    {"error": _("Send one lesson for each part.")}, status=status.HTTP_400_BAD_REQUEST
+                )
+            rewrite.finish(job, data["lessons"])
+        else:
+            rewrite.fail(job, data["error"])
+        job.save(update_fields=["lesson_rewrite", "rewritten_lessons", "modified"])
+        return Response({"state": job.lesson_rewrite["state"]})

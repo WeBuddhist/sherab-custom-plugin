@@ -246,15 +246,76 @@ class AuthorDraftAPITest(CourseDraftTestCase):
 
     def test_lessons_cant_be_moved_added_or_removed(self):
         job = self.make_job()
-        moved, added, removed = a_draft(), a_draft(), a_draft()
+        moved, added, removed, reordered = a_draft(), a_draft(), a_draft(), a_draft()
         moved["sections"][0]["lessons"][0]["last_line"] = 2
         added["sections"][1]["lessons"].append(lesson("s2-l2", "གསར་པ།", 8, 9, 90.0, 99.0))
         removed["sections"].pop()
+        # The last lesson put first, in a section of its own: out of the order of the teaching.
+        reordered["sections"] = [
+            {"id": "s0", "title": "ཐོག་མ།", "lessons": reordered["sections"][1]["lessons"]},
+            reordered["sections"][0],
+        ]
 
-        for draft in (moved, added, removed):
+        for draft in (moved, added, removed, reordered):
             assert self.call("job-course-draft", job, "put", draft).status_code == 400
         job.refresh_from_db()
         assert job.course_draft == a_draft()
+
+    def test_the_author_starts_a_new_section_at_a_lesson(self):
+        job = self.make_job()
+        draft = a_draft()
+        first = draft["sections"][0]
+        draft["sections"][:1] = [
+            {**first, "lessons": first["lessons"][:1]},
+            {"id": "new-1", "title": "ལེའུ་གསར་པ།", "lessons": first["lessons"][1:]},
+        ]
+
+        assert self.call("job-course-draft", job, "put", draft).status_code == 200
+        job.refresh_from_db()
+        assert [section["id"] for section in job.course_draft["sections"]] == ["s1", "new-1", "s2"]
+        assert [lesson["id"] for lesson in job.course_draft["sections"][1]["lessons"]] == ["s1-l2"]
+
+    def test_the_author_merges_two_sections(self):
+        job = self.make_job()
+        draft = a_draft()
+        draft["sections"] = [{**draft["sections"][0], "lessons": [
+            lesson for section in draft["sections"] for lesson in section["lessons"]
+        ]}]
+
+        assert self.call("job-course-draft", job, "put", draft).status_code == 200
+        job.refresh_from_db()
+        assert [lesson["id"] for lesson in job.course_draft["sections"][0]["lessons"]] == ["s1-l1", "s1-l2", "s2-l1"]
+
+    def test_the_author_moves_a_lesson_into_the_next_section(self):
+        job = self.make_job()
+        draft = a_draft()
+        last = draft["sections"][0]["lessons"].pop()
+        draft["sections"][1]["lessons"].insert(0, last)
+
+        assert self.call("job-course-draft", job, "put", draft).status_code == 200
+        job.refresh_from_db()
+        assert [lesson["id"] for lesson in job.course_draft["sections"][1]["lessons"]] == ["s1-l2", "s2-l1"]
+
+    def test_a_section_cant_be_left_empty(self):
+        job = self.make_job()
+        draft = a_draft()
+        draft["sections"].append({"id": "empty", "title": "སྟོང་པ།", "lessons": []})
+
+        assert self.call("job-course-draft", job, "put", draft).status_code == 400
+
+    def test_a_regrouped_draft_is_written_in_its_new_sections(self):
+        draft = a_draft()
+        draft["sections"][0]["lessons"][1]["include"] = True
+        first = draft["sections"][0]
+        draft["sections"][:1] = [
+            {**first, "lessons": first["lessons"][:1]},
+            {"id": "new-1", "title": "ལེའུ་གསར་པ།", "lessons": first["lessons"][1:]},
+        ]
+
+        written = course.build_course_json(draft, [], {}, {}, "ལོ་ཙཱ་བ།")
+
+        assert [len(section["subsections"]) for section in written["sections"]] == [1, 1, 1]
+        assert written["sections"][1]["title"].endswith("ལེའུ་གསར་པ།")
 
     def test_a_question_needs_different_options_and_a_real_answer(self):
         job = self.make_job()
