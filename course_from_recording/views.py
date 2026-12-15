@@ -15,6 +15,11 @@ Studio API for the "From a teaching recording" tool, used by the studio-extensio
                                                                     kept, queued straight away
     POST api/course-from-recording/v1/jobs/<id>/suggest/      -> queue a transcribed job to suggest a course
     PUT  api/course-from-recording/v1/jobs/<id>/course-draft/ -> save the author's changes to the draft course
+    POST api/course-from-recording/v1/jobs/<id>/combine/      -> ask the AI to write two neighbouring lessons as one
+    POST api/course-from-recording/v1/jobs/<id>/split/        -> ask the AI to write a lesson as two, split at a line
+    POST api/course-from-recording/v1/jobs/<id>/move-line/    -> ask the AI to write two lessons again, the line
+                                                                 between them moved
+    POST api/course-from-recording/v1/jobs/<id>/rewrite-seen/ -> the author's page has put the lessons written in
     POST api/course-from-recording/v1/jobs/<id>/build/        -> the teacher has reviewed it: cut the audio and
                                                                  write the course
 
@@ -41,17 +46,20 @@ from common.djangoapps.student.auth import has_course_author_access
 from course_partnerships.helpers import get_course_key_or_error
 from xmodule.modulestore.django import modulestore
 
-from . import outline, services
+from . import outline, rewrite, services
 from .models import BUSY_STATUSES, RecordingJob
 from .serializers import (
+    MAX_SECTION_LESSONS,
     BuildCourseSerializer,
+    CombineLessonsSerializer,
     CourseDraftSerializer,
     JobCreateSerializer,
+    MoveLineSerializer,
     ReuseRecordingSerializer,
     SpeakerLabelsSerializer,
+    SplitLessonSerializer,
     StartOverSerializer,
     TranscriptEditSerializer,
-    draft_structure,
     included_lessons,
 )
 
@@ -89,6 +97,21 @@ def busy_response(course_key, job=None):
     return None
 
 
+def stale_draft_response(request, job):
+    """
+    A 409 if the page's draft isn't the latest saved one (it says which save it follows, ``revision``): another
+    tab or author saved since, and this save would undo that. Else None. A request without one isn't checked.
+    """
+    revision = request.data.get("revision")
+    if revision is None or str(revision) == str(job.draft_revision):
+        return None
+    return Response(
+        {"error": _("This course was changed in another tab or by someone else. Reload the page to see the latest."),
+         "stale": True},
+        status=status.HTTP_409_CONFLICT,
+    )
+
+
 def serialize_job(job):
     return {
         "id": str(job.id),
@@ -110,7 +133,19 @@ def serialize_job(job):
         "course_draft": job.course_draft,
         "course_approved": job.course_approved_at is not None,
         "course_sections": job.course_sections,
+        # Only once written: the author may have moved or deleted these sections in Studio since.
+        "section_numbers": (
+            outline.section_numbers(job.course_id, job.course_sections)
+            if job.status == RecordingJob.Status.COURSE_READY and job.course_sections
+            else None
+        ),
         "course_context": job.course_context,
+        # Lessons being written again by the AI (combined or split), or just written (course_from_recording.rewrite).
+        "lesson_rewrite": rewrite.for_author(job),
+        # Which save of the draft this is: the page sends it back with its next change (stale_draft_response).
+        "draft_revision": job.draft_revision,
+        # What SherabAI wrote for the lessons it wrote again, to reset one to (the rest are in course_suggestion).
+        "rewritten_texts": rewrite.suggested_texts(job),
         "created": job.created.isoformat(),
         "modified": job.modified.isoformat(),
     }
@@ -143,11 +178,13 @@ class AuthorAPIView(APIView):
             return None, forbidden_response()
         return job, None
 
-    def queue(self, job, from_status, fail_if_redis_is_down=False, also_set=None):
+    def queue(self, job, from_status, fail_if_redis_is_down=False, also_set=None, refuse=None):
         """
         Move the job from ``from_status`` to "queued" and onto the service's queue. The move is one
         conditional update, so two requests at once (a double click) queue the job only once.
         ``also_set``: other fields that change with the move (e.g. the author's approval).
+        ``refuse``: a check of the job, locked until the move (so nothing changes it in between), that returns a
+        Response to stop the move, or None.
 
         If Redis is down the move is undone (``also_set`` too), or with ``fail_if_redis_is_down`` the job is
         marked failed instead, so the author gets the Retry button (for a job that never was "uploading" for
@@ -155,9 +192,14 @@ class AuthorAPIView(APIView):
         """
         also_set = also_set or {}
         before = {field: getattr(job, field) for field in also_set}
-        moved = RecordingJob.objects.filter(id=job.id, status=from_status).update(
-            status=RecordingJob.Status.QUEUED, progress=0, error="", modified=timezone.now(), **also_set
-        )
+        with transaction.atomic():
+            if refuse:
+                refused = refuse(RecordingJob.objects.select_for_update().get(id=job.id))
+                if refused:
+                    return refused
+            moved = RecordingJob.objects.filter(id=job.id, status=from_status).update(
+                status=RecordingJob.Status.QUEUED, progress=0, error="", modified=timezone.now(), **also_set
+            )
         if not moved:
             return Response({"error": _("This job has already been started.")}, status=status.HTTP_409_CONFLICT)
         try:
@@ -187,10 +229,14 @@ class JobsView(AuthorAPIView):
         if not has_course_author_access(request.user, course_key):
             return forbidden_response()
         job = RecordingJob.objects.filter(course_id=course_key).first()
-        # The upload limit too, so the tool page checks a file against the same limit Studio does.
-        return Response(
-            {"job": serialize_job(job) if job else None, "max_upload_mb": settings.COURSE_FROM_RECORDING_MAX_UPLOAD_MB}
-        )
+        # The course's name, for the tool page's heading, and the upload limit, so the page checks a file against
+        # the same limit Studio does.
+        course = modulestore().get_course(course_key)
+        return Response({
+            "job": serialize_job(job) if job else None,
+            "course_name": course.display_name_with_default if course else None,
+            "max_upload_mb": settings.COURSE_FROM_RECORDING_MAX_UPLOAD_MB,
+        })
 
     def post(self, request):
         serializer = JobCreateSerializer(data=request.data)
@@ -366,6 +412,8 @@ class JobStartOverView(AuthorAPIView):
             # A course already written stays in the course outline, with its audio; only the draft goes.
             job.course_draft = {}
             job.course_approved_at = None
+            job.lesson_rewrite = {}
+            job.rewritten_lessons = {}
             job.recording_kept = keep
             job.save()
         try:
@@ -451,7 +499,9 @@ class JobSuggestCourseView(AuthorAPIView):
 class JobCourseDraftView(AuthorAPIView):
     """
     The author's changes to the suggested course, saved as they go: titles, lessons switched off, summaries,
-    key points and questions. Where each lesson starts and ends can't change.
+    key points and questions, and which section each lesson is in (sections split, merged or regrouped, in the
+    order of the teaching). The lessons themselves, their order and where each starts and ends can't change,
+    except for lessons the AI wrote again, combined or split (course_from_recording.rewrite).
     """
 
     def put(self, request, job_id):
@@ -468,14 +518,201 @@ class JobCourseDraftView(AuthorAPIView):
                     {"error": _("The course can only be changed here before it is created.")},
                     status=status.HTTP_409_CONFLICT,
                 )
-            if draft_structure(draft) != draft_structure(job.course_draft):
+            if not rewrite.lessons_fit(draft, job):
                 return Response(
-                    {"error": _("Lessons can't be added, removed or moved here; only switched off.")},
+                    {"error": _(
+                        "Lessons can't be added, removed, reordered or made longer or shorter here; only switched "
+                        "off, moved into another section, combined or split."
+                    )},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
+            if rewrite.is_writing(job) and not rewrite.still_together(draft, job.lesson_rewrite):
+                return Response(
+                    {"error": _("SherabAI is writing some lessons again; they stay as they are until it is done.")},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            stale = stale_draft_response(request, job)
+            if stale:
+                return stale
             job.course_draft = draft
-            job.save(update_fields=["course_draft", "modified"])
-        return Response({"course_draft": job.course_draft})
+            job.draft_revision += 1
+            rewrite.note_saved(job, draft)
+            job.save(update_fields=["course_draft", "draft_revision", "lesson_rewrite", "modified"])
+        return Response({"course_draft": job.course_draft, "draft_revision": job.draft_revision})
+
+
+def transcript_of(job):
+    """The job's transcript (3-transcript/transcript.json), or a 503 Response if it can't be read just now."""
+    try:
+        return services.read_json(job, job.results["transcript_json"])
+    except (KeyError, ValueError, BotoCoreError, ClientError):
+        log.exception("Could not read the transcript of recording job %s", job.id)
+        return Response({"error": _("The transcript could not be read. Try again in a few minutes.")},
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE)
+
+
+class LessonRewriteView(AuthorAPIView):
+    """
+    Lessons written again by the AI from the teacher's words in them: two combined into one, one split in two, or
+    two with the line between them moved.
+    Saves the author's latest draft with the request, then queues the job; the job stays waiting for the author
+    meanwhile, and the result comes back on the job (``lesson_rewrite``). One request at a time.
+    """
+
+    serializer_class = None
+    # Whether ``what`` needs the transcript's lines (to cut a lesson at one of them).
+    needs_transcript = False
+
+    def post(self, request, job_id):
+        job, error = self.get_job(request, job_id)
+        if error:
+            return error
+        serializer = self.serializer_class(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        draft = data["course_draft"]
+        # Read before the job is locked, so a slow read never holds up the author's saves or the service's reports.
+        # The transcript file doesn't change once the course is being shaped.
+        lines = None
+        if self.needs_transcript:
+            lines = transcript_of(job)
+            if isinstance(lines, Response):
+                return lines
+        with transaction.atomic():
+            job = RecordingJob.objects.select_for_update().get(id=job.id)
+            if job.status != RecordingJob.Status.COURSE_DRAFT_READY:
+                return Response(
+                    {"error": _("The course can only be changed here before it is created.")},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            stale = stale_draft_response(request, job)
+            if stale:
+                return stale
+            if rewrite.is_writing(job):
+                return Response(
+                    {"error": _("SherabAI is already writing some lessons again. Wait for it to finish.")},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            if not rewrite.lessons_fit(draft, job):
+                return Response(
+                    {"error": _("This draft doesn't match the saved one. Reload the page and try again.")},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            asked = self.what(job, draft, data, lines)
+            if isinstance(asked, Response):
+                return asked
+            rewrite.start(job, draft, **asked)
+            job.draft_revision += 1
+            job.save(update_fields=[
+                "course_draft", "draft_revision", "lesson_rewrite", "rewritten_lessons", "modified",
+            ])
+        try:
+            services.enqueue(job, quick=True)
+        except redis.RedisError:
+            log.exception("Could not queue recording job %s to write lessons again", job.id)
+            message = _("SherabAI couldn't be asked just now. Try again in a few minutes.")
+            with transaction.atomic():
+                job = RecordingJob.objects.select_for_update().get(id=job.id)
+                rewrite.fail(job, message)
+                job.save(update_fields=["lesson_rewrite", "modified"])
+            return Response({"error": message}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        return Response({"job": serialize_job(job)})
+
+    def what(self, job, draft, data, lines):
+        """
+        The request's kind, the lessons it replaces and the new ones' places; or a Response refusing it. ``lines``:
+        the transcript, if ``needs_transcript``.
+        """
+        raise NotImplementedError
+
+
+class JobCombineLessonsView(LessonRewriteView):
+    """Two neighbouring lessons of a section, both kept, written again as one."""
+
+    serializer_class = CombineLessonsSerializer
+
+    def what(self, job, draft, data, lines):
+        pair = rewrite.neighbours(draft, *data["lessons"])
+        if pair is None or not all(lesson["include"] for lesson in pair):
+            return Response(
+                {"error": _("Only two lessons side by side in one section, both kept, can be combined.")},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return {"kind": rewrite.COMBINE, "originals": list(pair), "parts": [rewrite.combined_part(*pair)]}
+
+
+class JobSplitLessonView(LessonRewriteView):
+    """A kept lesson written again as two, the second starting at a line of its transcript the teacher says."""
+
+    serializer_class = SplitLessonSerializer
+    needs_transcript = True
+
+    def what(self, job, draft, data, lines):
+        lesson = rewrite.find(draft, data["lesson"])
+        if lesson is None or not lesson["include"]:
+            return Response({"error": _("Only a lesson that is kept can be split.")},
+                            status=status.HTTP_400_BAD_REQUEST)
+        # One lesson more: still within its section's limit (switched-off lessons count, as in the draft check),
+        # and, when the kept lessons are written as one section, within that one's too.
+        full = len(rewrite.section_of(draft, lesson["id"])["lessons"]) >= MAX_SECTION_LESSONS or (
+            draft["single_section"] and len(included_lessons(draft)) >= MAX_SECTION_LESSONS
+        )
+        if full:
+            return Response(
+                {"error": _("A section can hold at most {count} lessons, so this one can't be split.").format(
+                    count=MAX_SECTION_LESSONS)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        parts = rewrite.split_parts(lesson, data["line"], lines, job.transcript_edits or {})
+        if parts is None:
+            return Response(
+                {"error": _("Split a lesson at a line the teacher says, after its first line.")},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return {"kind": rewrite.SPLIT, "originals": [lesson], "parts": parts, "line": data["line"]}
+
+
+class JobMoveLineView(LessonRewriteView):
+    """
+    The line between a kept lesson and the next one in its section, both kept, moved to another line the teacher
+    says, in either of them; both are written again from their new lines.
+    """
+
+    serializer_class = MoveLineSerializer
+    needs_transcript = True
+
+    def what(self, job, draft, data, lines):
+        lesson = rewrite.find(draft, data["lesson"])
+        section = rewrite.section_of(draft, data["lesson"]) if lesson else None
+        ids = [item["id"] for item in section["lessons"]] if section else []
+        at = ids.index(lesson["id"]) if lesson else -1
+        pair = (lesson, section["lessons"][at + 1]) if section and at + 1 < len(ids) else None
+        if pair is None or not all(item["include"] for item in pair):
+            return Response(
+                {"error": _("The line can only be moved between two lessons side by side in one section, both kept.")},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        parts = rewrite.moved_parts(*pair, data["line"], lines, job.transcript_edits or {})
+        if parts is None:
+            return Response(
+                {"error": _("Move the line to another line the teacher says, leaving each lesson some of its words.")},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return {"kind": rewrite.MOVE, "originals": list(pair), "parts": parts, "line": data["line"]}
+
+
+class JobRewriteSeenView(AuthorAPIView):
+    """The author's page has put the lessons written again (request ``id``) in its draft; see rewrite.note_seen."""
+
+    def post(self, request, job_id):
+        job, error = self.get_job(request, job_id)
+        if error:
+            return error
+        with transaction.atomic():
+            job = RecordingJob.objects.select_for_update().get(id=job.id)
+            rewrite.note_seen(job, str(request.data.get("id") or ""))
+            job.save(update_fields=["lesson_rewrite", "modified"])
+        return Response({"state": (job.lesson_rewrite or {}).get("state")})
 
 
 class JobBuildCourseView(AuthorAPIView):
@@ -494,5 +731,25 @@ class JobBuildCourseView(AuthorAPIView):
         # The approval is saved with the move to "queued" and undone with it if the job can't be queued, so a
         # draft the author can still change is never marked as reviewed.
         return self.queue(
-            job, from_status=RecordingJob.Status.COURSE_DRAFT_READY, also_set={"course_approved_at": timezone.now()}
+            job,
+            from_status=RecordingJob.Status.COURSE_DRAFT_READY,
+            also_set={"course_approved_at": timezone.now()},
+            refuse=self.rewrite_pending,
         )
+
+    @staticmethod
+    def rewrite_pending(job):
+        """
+        A 409 while lessons are being written again, or are written but not yet in the saved draft while the ones
+        they replace still are (the author's page puts them in within a few seconds): created now, the course would
+        leave them out. Else None.
+        """
+        request = rewrite.current(job)
+        if request.get("state") == rewrite.WRITING or (
+            request.get("state") == rewrite.DONE and rewrite.still_together(job.course_draft, request)
+        ):
+            return Response(
+                {"error": _("SherabAI is still writing some lessons again. Create the course once it is done.")},
+                status=status.HTTP_409_CONFLICT,
+            )
+        return None

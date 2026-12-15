@@ -42,12 +42,18 @@ LABELS = {
     "key_points": "གནད་དོན་གཙོ་བོ།",
     "check": "སྦྱོང་ཚན།",
     "reflect": "བསམ་ཞིབ།",
-    "summary": "བསྡུས་དོན།",
+    # The heading over a lesson's main content (the draft's "summary": what the lesson teaches, written out).
+    "summary": "སློབ་ཚན་གྱི་ནང་དོན།",
     "teaching": "གསུང་ཆོས།",
     "tibetan_track": "བོད་སྐད།",
     "translator_track": "ལོ་ཙཱ་བ།",
     "question": "དྲི་བ།",
     "explanation": "འགྲེལ་བཤད།",
+}
+
+# Labels courses were written with before, still recognised when a course is read back (outline.py).
+OLD_LABELS = {
+    "summary": ("བསྡུས་དོན།",),
 }
 
 TIBETAN_DIGITS = str.maketrans("0123456789", "༠༡༢༣༤༥༦༧༨༩")

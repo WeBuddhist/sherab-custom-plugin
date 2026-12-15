@@ -9,6 +9,10 @@ from django.urls import path
 
 from .views import (
     JobBuildCourseView,
+    JobCombineLessonsView,
+    JobMoveLineView,
+    JobRewriteSeenView,
+    JobSplitLessonView,
     JobCourseDraftView,
     JobDetailView,
     JobRetryView,
@@ -20,7 +24,7 @@ from .views import (
     JobSuggestCourseView,
     JobTranscriptEditView,
 )
-from .views_service import ServiceCourseView, ServiceJobView
+from .views_service import ServiceCourseView, ServiceJobView, ServiceRewrittenLessonsView
 
 app_name = "course_from_recording"
 
@@ -51,11 +55,28 @@ urlpatterns = [
         JobCourseDraftView.as_view(),
         name="job-course-draft",
     ),
+    path(
+        "api/course-from-recording/v1/jobs/<uuid:job_id>/combine/", JobCombineLessonsView.as_view(), name="job-combine"
+    ),
+    path("api/course-from-recording/v1/jobs/<uuid:job_id>/split/", JobSplitLessonView.as_view(), name="job-split"),
+    path(
+        "api/course-from-recording/v1/jobs/<uuid:job_id>/move-line/", JobMoveLineView.as_view(), name="job-move-line"
+    ),
+    path(
+        "api/course-from-recording/v1/jobs/<uuid:job_id>/rewrite-seen/",
+        JobRewriteSeenView.as_view(),
+        name="job-rewrite-seen",
+    ),
     path("api/course-from-recording/v1/jobs/<uuid:job_id>/build/", JobBuildCourseView.as_view(), name="job-build"),
     path("api/course-from-recording/v1/service/jobs/<uuid:job_id>/", ServiceJobView.as_view(), name="service-job"),
     path(
         "api/course-from-recording/v1/service/jobs/<uuid:job_id>/course/",
         ServiceCourseView.as_view(),
         name="service-job-course",
+    ),
+    path(
+        "api/course-from-recording/v1/service/jobs/<uuid:job_id>/rewritten/",
+        ServiceRewrittenLessonsView.as_view(),
+        name="service-job-rewritten",
     ),
 ]

@@ -108,6 +108,21 @@ class RecordingJob(TimeStampedModel):
         default=dict, blank=True, help_text=_("What the course already had: its sections and lessons, in short.")
     )
 
+    # Lessons written again by the AI: two combined into one, or one split in two (course_from_recording.rewrite).
+    # The latest request, while the service writes it and after; and every lesson written so far, so the draft
+    # check knows which lessons may stand in it.
+    lesson_rewrite = models.JSONField(
+        default=dict, blank=True, help_text=_("The latest request to write lessons again, and its result.")
+    )
+    rewritten_lessons = models.JSONField(
+        default=dict, blank=True, help_text=_("The suggested lessons, and each one written again since.")
+    )
+    # Counts the author's saves of the draft. Each save says which one it follows, so a save from a page showing an
+    # older copy (another tab, another author) is refused rather than undoing what was saved since.
+    draft_revision = models.PositiveIntegerField(
+        default=0, help_text=_("How many times the author's draft has been saved.")
+    )
+
     class Meta:
         ordering = ["-created"]
 
