@@ -12,3 +12,5 @@ __pycache__
 *.egg-info
 
 graphify-out/
+# Claude Code session handoff notes
+.claude/handoffs/
