@@ -593,6 +593,72 @@ class WriteCourseTest(CourseDraftTestCase):
         assert job.error == "The audio of some lessons is missing: s2-l1."
         assert self.store.get_course(self.course.id).children == []
 
+    def test_chanting_and_prayers_come_first_on_the_listen_page(self):
+        job = self.make_job(status="writing_course")
+        audio = {**self.AUDIO, "s1-l1": {"tracks": {
+            **self.AUDIO["s1-l1"]["tracks"], "recitation": "5-lessons/lesson-1-1_recitation.mp3",
+        }}}
+
+        assert self.write(job, audio).data["status"] == "course_ready"
+
+        job.refresh_from_db()
+        first, second = (self.block(key) for key in job.course_sections)
+        listen = first.get_children()[0].get_children()[0].get_children()[0].data
+        heading = f"<h3>{course.LABELS['recitation']}</h3>"
+        # Under its own heading, before the teacher's Tibetan track.
+        assert heading in listen
+        assert listen.index(heading) < listen.index("lesson-1-1_recitation.mp3") < listen.index("lesson-1-1_bo.mp3")
+        # A lesson without chanting has no recitation part.
+        listen_2 = second.get_children()[0].get_children()[0].get_children()[0].data
+        assert heading not in listen_2 and "recitation" not in listen_2
+        # The clip is copied to the public bucket like the others.
+        folder = job.folder.split("/course-from-recording/")[1]
+        copied = {call.kwargs["Key"] for call in self.s3.copy_object.call_args_list}
+        assert f"course-audio/{folder}/lesson-1-1_recitation.mp3" in copied
+
+    def test_the_prayers_matched_to_the_chanting_are_under_its_audio(self):
+        def chanting(start, end, prayer=None):
+            return {"start": start, "end": end, "speaker": "chanting", "text": "ཀ་ཀ།", "warnings": [],
+                    **({"prayer": prayer} if prayer else {})}
+
+        # The second lesson (70-90 s) ends with chanting: two lines of one prayer, a weak match, and no match.
+        lines = TRANSCRIPT[:7] + [
+            chanting(80.0, 83.0, {"name": "Heart Sutra", "text": "ཤེས་རབ། །\nཕ་རོལ།", "score": 0.9, "weak": False}),
+            chanting(83.0, 85.0, {"name": "Heart Sutra", "text": "སྙིང་པོ།", "score": 0.8, "weak": False}),
+            chanting(85.0, 87.0, {"name": "Dedication", "text": "བསྔོ་བ།", "score": 0.4, "weak": True}),
+            chanting(87.0, 89.0),
+        ]
+        self.s3.get_object.side_effect = lambda **_: {"Body": io.BytesIO(json.dumps(lines).encode())}
+        job = self.make_job(status="writing_course")
+        audio = {**self.AUDIO, "s2-l1": {"tracks": {
+            "bo": "5-lessons/lesson-2-1_bo.mp3", "recitation": "5-lessons/lesson-2-1_recitation.mp3",
+        }}}
+
+        assert self.write(job, audio).data["status"] == "course_ready"
+
+        job.refresh_from_db()
+        first, second = (self.block(key) for key in job.course_sections)
+        listen = second.get_children()[0].get_children()[0].get_children()[0].data
+        # One block per prayer, its verse lines kept.
+        assert '<h4>Heart Sutra</h4>\n<div lang="bo">\n<p>ཤེས་རབ། །<br>\nཕ་རོལ། སྙིང་པོ།</p>\n</div>' in listen
+        assert listen.index("lesson-2-1_recitation.mp3") < listen.index("Heart Sutra") < listen.index("lesson-2-1_bo")
+        assert "Dedication" not in listen and "བསྔོ་བ།" not in listen  # a weak match isn't shown to learners
+        # The first lesson has no chanting: no recitation part.
+        listen_1 = first.get_children()[0].get_children()[0].get_children()[0].data
+        assert course.LABELS["recitation"] not in listen_1
+
+    def test_an_unknown_track_is_refused(self):
+        job = self.make_job(status="writing_course")
+        audio = {**self.AUDIO, "s2-l1": {"tracks": {"bo": "5-lessons/lesson-2-1_bo.mp3",
+                                                     "music": "5-lessons/lesson-2-1_music.mp3"}}}
+
+        views_outside_transactions(self)
+        response = self.write(job, audio)
+
+        assert response.status_code == 400
+        assert "Unknown audio track: music." in str(response.data)
+        assert self.s3.copy_object.call_count == 0  # nothing was copied or written
+
     def test_a_course_still_being_written_is_not_written_again(self):
         job = self.make_job(status="writing_course")
         lock = f"course_from_recording:writing_course:{job.id}"
@@ -723,6 +789,26 @@ class WriteCourseTest(CourseDraftTestCase):
         with mock.patch("course_from_recording.views_service.write_course", side_effect=RuntimeError("boom")):
             response = self.write(job)
         assert (response.status_code, response.data["status"]) == (200, "failed")
+
+
+class RecitationTextsTest(SimpleTestCase):
+    @staticmethod
+    def line(start, speaker="chanting", name=None, text="ཀ།", weak=False):
+        prayer = {"name": name, "text": text, "score": 0.9, "weak": weak} if name else None
+        return {"start": start, "end": start + 1, "speaker": speaker, **({"prayer": prayer} if prayer else {})}
+
+    def test_neighbouring_lines_of_a_prayer_are_one_and_a_pause_does_not_end_it(self):
+        lines = [self.line(0, name="A", text="ཀ།"), self.line(1, "no speech"), self.line(2, name="A", text="ཁ།"),
+                 self.line(3, name="B", text="ག།"), self.line(4, "teacher"), self.line(5, name="B", text="ང།")]
+        assert course.recitation_texts(lines, 0, 10) == [("A", "ཀ། ཁ།"), ("B", "ག།"), ("B", "ང།")]
+
+    def test_only_lines_in_the_lesson_and_good_matches(self):
+        lines = [self.line(0, name="A"), self.line(5, name="B"), self.line(6, name="C", weak=True), self.line(7),
+                 self.line(9, name="D")]
+        assert course.recitation_texts(lines, 5, 9) == [("B", "ཀ།")]
+
+    def test_a_transcript_from_before_prayer_texts_has_none(self):
+        assert course.recitation_texts(TRANSCRIPT, 0, 90) == []
 
 
 class TeacherParagraphsTest(SimpleTestCase):

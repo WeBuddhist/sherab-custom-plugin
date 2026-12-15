@@ -142,6 +142,31 @@ class RecordingJob(TimeStampedModel):
         return os.path.splitext(self.original_filename)[1].lower()
 
 
+class PrayerText(models.Model):
+    """
+    The text of a prayer recited in a job's recording, from a file the author uploaded (course_from_recording.prayers).
+    The service matches the chanting it transcribes to these texts, so the course shows the prayer as written.
+
+    Kept apart from RecordingJob so the tool page's frequent reads of a job never load the texts. A started-over
+    job keeps its prayers; a new job for the course may copy them (views.JobsView, JobReuseRecordingView).
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    job = models.ForeignKey(RecordingJob, on_delete=models.CASCADE, related_name="prayer_texts")
+    name = models.CharField(max_length=100, help_text=_("The file name without its extension."))
+    filename = models.CharField(max_length=255)
+    text = models.TextField()
+    syllables = models.PositiveIntegerField(default=0)
+    position = models.PositiveSmallIntegerField(default=0, help_text=_("The order the author gave the files in."))
+    created = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["position", "created"]
+
+    def __str__(self):
+        return f"{self.name} ({self.job_id})"
+
+
 # Steps the audio service reports while it works.
 SERVICE_STATUSES = (
     RecordingJob.Status.CLEANING,

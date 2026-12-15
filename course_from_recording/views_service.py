@@ -6,6 +6,8 @@ API for the studio tool service (the background container), not for browsers.
     POST  api/course-from-recording/v1/service/jobs/<id>/course/ -> the lesson clips are cut: write the course
     POST  api/course-from-recording/v1/service/jobs/<id>/rewritten/ -> lessons the author asked to combine or
                                                                       split, written again (or why they couldn't be)
+    GET   api/course-from-recording/v1/service/jobs/<id>/prayers/ -> the texts of the prayers recited, to match
+                                                                    the chanting to
 
 The service takes only a job id from the Redis queue and reads everything else
 here, so an entry nobody created through the Studio API leads nowhere. Every
@@ -84,6 +86,9 @@ class ServiceJobView(APIView):
                 "course_context": job.course_context,
                 # Lessons the author asked to combine or split, while they wait for it (else None).
                 "lesson_rewrite": rewrite.for_service(job),
+                # How many prayer texts the author uploaded: with any, the service transcribes the chanting too and
+                # matches it to them (the texts themselves come from ServicePrayersView).
+                "prayer_count": job.prayer_texts.count(),
             }
         )
 
@@ -229,6 +234,19 @@ class ServiceCourseView(APIView):
                 job.error = message
                 job.save(update_fields=["status", "error", "modified"])
         return Response({"status": job.status, "error": message})
+
+
+class ServicePrayersView(APIView):
+    """The texts of the prayers recited in the job's recording, in the author's order: [{name, text}]."""
+
+    authentication_classes = ()
+    permission_classes = (HasServiceToken,)
+
+    def get(self, request, job_id):
+        job = RecordingJob.objects.filter(id=job_id).first()
+        if job is None:
+            return Response({"error": _("Job not found.")}, status=status.HTTP_404_NOT_FOUND)
+        return Response([{"name": prayer.name, "text": prayer.text} for prayer in job.prayer_texts.all()])
 
 
 class ServiceRewrittenLessonsView(APIView):
