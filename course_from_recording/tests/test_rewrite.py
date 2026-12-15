@@ -355,6 +355,45 @@ class RewriteSafetyTest(CombineTestCase):
         draft["sections"][1]["lessons"][-1]["include"] = False  # one fewer kept: room again
         assert self.call("job-split", job, body={"lesson": "l0", "line": 1, "course_draft": draft}).status_code == 200
 
+    def test_one_section_mode_still_keeps_each_section_within_fifty(self):
+        # 49 lessons kept in all, but a section of 50 (one switched off): split, it would hold 51, and the draft
+        # could no longer be saved.
+        draft = a_long_draft(100)
+        first, second = draft["sections"][0]["lessons"], draft["sections"][1]["lessons"]
+        first[0:2] = [lesson("l0", "ཀ", 0, 1, 0.0, 2.0)]
+        first.append(second.pop(0))
+        for item in second:
+            item["include"] = False
+        first[-2]["include"] = False
+        draft["single_section"] = True
+        job = self.make_job(course_draft=draft)
+        lines = [{"start": float(n), "end": n + 1.0, "speaker": "teacher", "text": "ཀ།", "warnings": []}
+                 for n in range(101)]
+        self.s3.get_object.side_effect = lambda **_: {"Body": io.BytesIO(json.dumps(lines).encode())}
+
+        response = self.call("job-split", job, body={"lesson": "l0", "line": 1, "course_draft": draft})
+
+        assert (response.status_code, "at most 50" in response.data["error"]) == (400, True)
+        self.redis.lpush.assert_not_called()
+
+    def test_the_course_waits_for_written_lessons_to_go_in(self):
+        job = self.make_job()
+        written = self.written(job)
+        # Written, but not yet in the saved draft: created now, the course would leave them out.
+        assert self.call("job-build", job, body={"approved": True}).status_code == 409
+
+        assert self.call("job-course-draft", job, "put", combined(both_kept(), written)).status_code == 200
+        assert self.call("job-build", job, body={"approved": True}).status_code == 200
+
+    def test_written_lessons_that_can_no_longer_go_in_dont_hold_up_the_course(self):
+        job = self.make_job()
+        self.written(job)
+        # The lessons they replace are no longer side by side (e.g. changed in another tab since).
+        apart = both_kept()
+        apart["sections"].insert(1, {"id": "s3", "title": "གསར་པ།", "lessons": [apart["sections"][0]["lessons"].pop()]})
+        RecordingJob.objects.filter(id=job.id).update(course_draft=apart)
+        assert self.call("job-build", job, body={"approved": True}).status_code == 200
+
     def test_the_page_says_it_has_the_lessons(self):
         job = self.make_job()
         self.written(job)
