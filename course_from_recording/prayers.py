@@ -26,6 +26,7 @@ MIN_SYLLABLES = 10
 MAX_NAME = 100
 
 WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
 TIBETAN = re.compile(r"[ༀ-࿿]")
 SYLLABLE_BREAK = re.compile(r"[་-༔\s]+")  # tsheg, shad and the other marks between syllables
 
@@ -59,6 +60,42 @@ def _text_of_txt(data, filename):
     ))
 
 
+def _paragraph_lines(paragraph):
+    """
+    A paragraph's text, then the text of the paragraphs inside it (a text box holds its own), each read once:
+    [line]. Word keeps a second copy of a text box for older programs (mc:Fallback); it is skipped.
+    """
+    parts, inner = [], []
+
+    def walk(element):
+        for child in element:
+            if child.tag == FALLBACK:
+                continue
+            if child.tag == f"{WORD_NS}p":
+                inner.extend(_paragraph_lines(child))
+            elif child.tag == f"{WORD_NS}t":
+                parts.append(child.text or "")
+            elif child.tag == f"{WORD_NS}tab":
+                parts.append(" ")
+            elif child.tag in (f"{WORD_NS}br", f"{WORD_NS}cr"):
+                parts.append("\n")
+            else:
+                walk(child)
+
+    walk(paragraph)
+    return ["".join(parts)] + inner
+
+
+def _document_lines(element):
+    """The text of every paragraph in ``element``, in order, one line each."""
+    lines = []
+    for child in element:
+        if child.tag == FALLBACK:
+            continue
+        lines.extend(_paragraph_lines(child) if child.tag == f"{WORD_NS}p" else _document_lines(child))
+    return lines
+
+
 def _text_of_docx(data, filename):
     unreadable = PrayerFileError(_("{file} could not be read as a Word document.").format(file=filename))
     try:
@@ -67,23 +104,11 @@ def _text_of_docx(data, filename):
             if info.file_size > MAX_DOCUMENT_XML_BYTES:
                 raise PrayerFileError(_("{file} is too large to read.").format(file=filename))
             root = ElementTree.fromstring(document.read(info))
+        return "\n".join(_document_lines(root))
     except PrayerFileError:
         raise
-    except Exception as error:  # a broken zip, no document.xml, broken or unsafe XML
+    except Exception as error:  # a broken zip, no document.xml, broken, unsafe or too deeply nested XML
         raise unreadable from error
-
-    lines = []
-    for paragraph in root.iter(f"{WORD_NS}p"):
-        parts = []
-        for element in paragraph.iter():
-            if element.tag == f"{WORD_NS}t":
-                parts.append(element.text or "")
-            elif element.tag == f"{WORD_NS}tab":
-                parts.append(" ")
-            elif element.tag in (f"{WORD_NS}br", f"{WORD_NS}cr"):
-                parts.append("\n")
-        lines.append("".join(parts))
-    return "\n".join(lines)
 
 
 def clean_text(text):

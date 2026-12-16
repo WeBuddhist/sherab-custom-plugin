@@ -51,6 +51,17 @@ def test_tabs_and_line_breaks_in_a_word_document():
     )
 
 
+def test_the_text_of_a_text_box_is_read_once():
+    # Word writes a text box twice: as it is (mc:Choice) and for older programs (mc:Fallback).
+    first, second = VERSE.split(" ", 1)
+    box = f"<w:txbxContent><w:p><w:r><w:t>{second}</w:t></w:r></w:p></w:txbxContent>"
+    xml = (f'<w:document {W} xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body>'
+           f"<w:p><w:r><w:t>{first}</w:t></w:r><w:r><mc:AlternateContent><mc:Choice>{box}</mc:Choice>"
+           f"<mc:Fallback><w:pict>{box}</w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p>"
+           "</w:body></w:document>")
+    assert prayers.read_prayer_file("a.docx", docx(xml=xml))[1] == f"{first}\n{second}"
+
+
 def test_a_broken_or_unsafe_word_document_is_refused():
     entity = (f'<?xml version="1.0"?><!DOCTYPE d [<!ENTITY x "{VERSE}">]>'
               f"<w:document {W}><w:body><w:p><w:r><w:t>&x;</w:t></w:r></w:p></w:body></w:document>")

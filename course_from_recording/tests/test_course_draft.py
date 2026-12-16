@@ -649,8 +649,8 @@ class WriteCourseTest(CourseDraftTestCase):
 
     def test_an_unknown_track_is_refused(self):
         job = self.make_job(status="writing_course")
-        audio = {**self.AUDIO, "s2-l1": {"tracks": {"bo": "5-lessons/lesson-2-1_bo.mp3",
-                                                     "music": "5-lessons/lesson-2-1_music.mp3"}}}
+        tracks = {"bo": "5-lessons/lesson-2-1_bo.mp3", "music": "5-lessons/lesson-2-1_music.mp3"}
+        audio = {**self.AUDIO, "s2-l1": {"tracks": tracks}}
 
         views_outside_transactions(self)
         response = self.write(job, audio)
@@ -793,14 +793,20 @@ class WriteCourseTest(CourseDraftTestCase):
 
 class RecitationTextsTest(SimpleTestCase):
     @staticmethod
-    def line(start, speaker="chanting", name=None, text="ཀ།", weak=False):
-        prayer = {"name": name, "text": text, "score": 0.9, "weak": weak} if name else None
+    def line(start, speaker="chanting", name=None, text="ཀ།", weak=False, verse_end=False):
+        prayer = {"name": name, "text": text, "score": 0.9, "weak": weak, "verse_end": verse_end} if name else None
         return {"start": start, "end": start + 1, "speaker": speaker, **({"prayer": prayer} if prayer else {})}
 
     def test_neighbouring_lines_of_a_prayer_are_one_and_a_pause_does_not_end_it(self):
         lines = [self.line(0, name="A", text="ཀ།"), self.line(1, "no speech"), self.line(2, name="A", text="ཁ།"),
                  self.line(3, name="B", text="ག།"), self.line(4, "teacher"), self.line(5, name="B", text="ང།")]
         assert course.recitation_texts(lines, 0, 10) == [("A", "ཀ། ཁ།"), ("B", "ག།"), ("B", "ང།")]
+
+    def test_a_line_that_ends_a_verse_puts_the_next_on_a_line_of_its_own(self):
+        lines = [self.line(0, name="A", text="ཀ།"), self.line(1, name="A", text="ཁ།", verse_end=True),
+                 self.line(2, name="A", text="ག།"), self.line(3, name="A", text="ང།", verse_end=True)]
+        assert course.recitation_texts(lines, 0, 10) == [("A", "ཀ། ཁ།\nག། ང།")]
+        assert "<p>ཀ། ཁ།<br>\nག། ང།</p>" in course.listen_html({}, "", [], course.recitation_texts(lines, 0, 10))
 
     def test_only_lines_in_the_lesson_and_good_matches(self):
         lines = [self.line(0, name="A"), self.line(5, name="B"), self.line(6, name="C", weak=True), self.line(7),

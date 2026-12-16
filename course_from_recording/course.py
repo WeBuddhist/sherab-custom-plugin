@@ -100,10 +100,12 @@ def recitation_texts(lines, start, end):
     """
     The prayers chanted in the lesson ``start``-``end`` (seconds), as written in the author's prayer files:
     [(name, text)]. From the chanting lines the service matched to a prayer (their "prayer"); weak matches are
-    left out, so learners only read a prayer the tool is sure of. Neighbouring lines of the same prayer are one.
+    left out, so learners only read a prayer the tool is sure of. Neighbouring lines of the same prayer are one,
+    on a new line where the previous one ended a verse of the prayer (its "verse_end").
     """
     blocks = []
     previous = None
+    verse_ended = False
     for line in lines:
         prayer = line.get("prayer") if line.get("speaker") == "chanting" else None
         if line.get("speaker") == "no speech":
@@ -115,10 +117,11 @@ def recitation_texts(lines, start, end):
         if not text:
             continue
         if previous == prayer["name"]:
-            blocks[-1] = (prayer["name"], f"{blocks[-1][1]} {text}")
+            blocks[-1] = (prayer["name"], blocks[-1][1] + ("\n" if verse_ended else " ") + text)
         else:
             blocks.append((prayer["name"], text))
         previous = prayer["name"]
+        verse_ended = bool(prayer.get("verse_end"))
     return blocks
 
 
