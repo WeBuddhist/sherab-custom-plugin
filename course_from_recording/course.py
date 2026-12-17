@@ -5,7 +5,9 @@ Write the approved draft into the course (phase 2), with the AI course creator's
 
 Every lesson the author kept becomes a subsection of four unit pages:
 
-    Listen       the lesson's audio (Tibetan track, translator's track) and the teacher's own words
+    Listen       the lesson's audio (chanting and prayers first, if any, under their own heading, with the text of
+                 each prayer the service matched the chanting to; then the Tibetan track and the translator's
+                 track) and the teacher's own words
     Key points   the summary and the key points
     Check        one practice question per Problem component, not graded; no try limit of its own (the
                  course's "Maximum Attempts" setting applies: unlimited unless the course sets a number)
@@ -45,6 +47,8 @@ LABELS = {
     # The heading over a lesson's main content (the draft's "summary": what the lesson teaches, written out).
     "summary": "སློབ་ཚན་གྱི་ནང་དོན།",
     "teaching": "གསུང་ཆོས།",
+    # The heading over the chanting and prayers of a lesson, with their own player.
+    "recitation": "ཁ་འདོན།",
     "tibetan_track": "བོད་སྐད།",
     "translator_track": "ལོ་ཙཱ་བ།",
     "question": "དྲི་བ།",
@@ -92,15 +96,54 @@ def teacher_paragraphs(lines, edits, first, last):
     return paragraphs
 
 
+def recitation_texts(lines, start, end):
+    """
+    The prayers chanted in the lesson ``start``-``end`` (seconds), as written in the author's prayer files:
+    [(name, text)]. From the chanting lines the service matched to a prayer (their "prayer"); weak matches are
+    left out, so learners only read a prayer the tool is sure of. Neighbouring lines of the same prayer are one,
+    on a new line where the previous one ended a verse of the prayer (its "verse_end").
+    """
+    blocks = []
+    previous = None
+    verse_ended = False
+    for line in lines:
+        prayer = line.get("prayer") if line.get("speaker") == "chanting" else None
+        if line.get("speaker") == "no speech":
+            continue  # a pause in the chanting doesn't end the prayer
+        if not prayer or prayer.get("weak") or not start <= float(line["start"]) < end:
+            previous = None
+            continue
+        text = (prayer.get("text") or "").strip()
+        if not text:
+            continue
+        if previous == prayer["name"]:
+            blocks[-1] = (prayer["name"], blocks[-1][1] + ("\n" if verse_ended else " ") + text)
+        else:
+            blocks.append((prayer["name"], text))
+        previous = prayer["name"]
+        verse_ended = bool(prayer.get("verse_end"))
+    return blocks
+
+
+def _audio(url):
+    return f'<audio controls preload="none" src="{escape(url, {chr(34): "&quot;"})}"></audio>'
+
+
 def _player(label, url):
-    return (
-        f'<p class="recording-lesson__track"><strong>{escape(label)}</strong></p>\n'
-        f'<audio controls preload="none" src="{escape(url, {chr(34): "&quot;"})}"></audio>'
-    )
+    return f'<p class="recording-lesson__track"><strong>{escape(label)}</strong></p>\n' + _audio(url)
 
 
-def listen_html(tracks, translator_label, paragraphs):
+def listen_html(tracks, translator_label, paragraphs, prayers=()):
     parts = []
+    if tracks.get("recitation") or prayers:
+        parts.append(f"<h3>{escape(LABELS['recitation'])}</h3>")
+        if tracks.get("recitation"):
+            parts.append(_audio(tracks["recitation"]))
+        for name, text in prayers:
+            parts.append(f"<h4>{escape(name)}</h4>")
+            # The prayer's own line breaks (its verse lines) stay.
+            verse = "<br>\n".join(escape(line.strip()) for line in text.split("\n") if line.strip())
+            parts.append(f'<div lang="bo">\n<p>{verse}</p>\n</div>')
     if tracks.get("bo"):
         parts.append(_player(LABELS["tibetan_track"], tracks["bo"]))
     if tracks.get("translator"):
@@ -130,10 +173,10 @@ def _html(title, body):
     return {"type": "html", "title": title, "body": body}
 
 
-def lesson_units(lesson, tracks, translator_label, paragraphs):
+def lesson_units(lesson, tracks, translator_label, paragraphs, prayers=()):
     """The four pages of one lesson, in the AI course creator's course JSON. Empty pages are left out."""
     units = [{"title": LABELS["listen"], "components": [_html(LABELS["listen"], listen_html(
-        tracks, translator_label, paragraphs
+        tracks, translator_label, paragraphs, prayers
     ))]}]
     if lesson["summary"].strip() or lesson["key_points"]:
         units.append({"title": LABELS["key_points"], "components": [
@@ -186,6 +229,7 @@ def build_course_json(draft, lines, edits, audio_urls, translator_label, first_n
                     audio_urls.get(lesson["id"], {}),
                     translator_label,
                     teacher_paragraphs(lines, edits, lesson["first_line"], lesson["last_line"]),
+                    recitation_texts(lines, float(lesson["start"]), float(lesson["end"])),
                 ),
             }
             for lesson in section["lessons"]

@@ -2,10 +2,12 @@
 Tests for the Studio API (views.py). Run under CMS test settings.
 """
 
+import json
 from unittest import mock
 
 import redis
 from botocore.exceptions import ClientError
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from django.urls import reverse
 from opaque_keys.edx.keys import CourseKey
@@ -13,7 +15,7 @@ from rest_framework.test import APIClient
 
 from common.djangoapps.student.tests.factories import UserFactory
 from course_from_recording import services, views
-from course_from_recording.models import RecordingJob
+from course_from_recording.models import PrayerText, RecordingJob
 from course_from_recording.tests import views_outside_transactions
 from xmodule.modulestore.django import modulestore
 from xmodule.modulestore.tests.django_utils import ModuleStoreTestCase
@@ -569,6 +571,135 @@ class StudioJobsAPITest(ModuleStoreTestCase):
         assert RecordingJob.objects.count() == 1
         old.refresh_from_db()
         assert old.recording_kept
+
+    # Prayer texts
+
+    VERSE = "བྱང་ཆུབ་སེམས་མཆོག་རིན་པོ་ཆེ། །མ་སྐྱེས་པ་རྣམས་སྐྱེ་གྱུར་ཅིག །"
+
+    def prayer_file(self, name="Dedication.txt", text=None):
+        return SimpleUploadedFile(name, (text or self.VERSE).encode(), content_type="text/plain")
+
+    def multipart(self, url, payload, files):
+        return self.client.post(url, {"data": json.dumps(payload), "prayer_files": files}, format="multipart")
+
+    def create_with_prayers(self, files, **changes):
+        return self.multipart(reverse("course_from_recording:jobs"), self.create_payload(**changes), files)
+
+    def add_prayer(self, job, name="Heart Sutra", position=0):
+        return PrayerText.objects.create(
+            job=job, name=name, filename=f"{name}.txt", text=self.VERSE, syllables=14, position=position
+        )
+
+    def test_create_with_prayer_files_keeps_their_text(self):
+        response = self.create_with_prayers([self.prayer_file("Heart Sutra.txt"), self.prayer_file()])
+
+        assert response.status_code == 201
+        job = RecordingJob.objects.get()
+        assert [(p.name, p.filename, p.text, p.syllables) for p in job.prayer_texts.all()] == [
+            ("Heart Sutra", "Heart Sutra.txt", self.VERSE, 14), ("Dedication", "Dedication.txt", self.VERSE, 14),
+        ]
+        assert [prayer["name"] for prayer in response.data["job"]["prayer_texts"]] == ["Heart Sutra", "Dedication"]
+        assert job.metadata["teacher"] == "Geshe Tenzin"  # the details came in the "data" field
+
+    def test_a_job_without_prayers_has_none(self):
+        assert self.create().data["job"]["prayer_texts"] == []
+
+    def test_a_prayer_file_that_cant_be_used_creates_no_job(self):
+        for files in (
+            [self.prayer_file(text="Only English here, nothing to match the chanting to.")],
+            [self.prayer_file("prayer.pdf")],
+            [self.prayer_file(f"{n}.txt") for n in range(6)],
+        ):
+            response = self.create_with_prayers(files)
+            assert response.status_code == 400
+            assert response.data["field"] == "prayer_files"
+        assert not RecordingJob.objects.exists()
+        assert not PrayerText.objects.exists()
+
+    def test_the_details_must_be_json_in_a_multipart_request(self):
+        url = reverse("course_from_recording:jobs")
+        response = self.client.post(url, {"data": "not json", "prayer_files": [self.prayer_file()]}, format="multipart")
+        assert response.status_code == 400
+        assert not RecordingJob.objects.exists()
+
+    def test_a_new_job_keeps_the_prayers_of_the_job_started_over(self):
+        old = self.make_job(status="cancelled")
+        first, second = self.add_prayer(old, "Heart Sutra"), self.add_prayer(old, "Refuge", 1)
+
+        payload = self.create_payload(keep_prayers=[str(second.id)])
+        response = self.multipart(reverse("course_from_recording:jobs"), payload, [self.prayer_file()])
+
+        assert response.status_code == 201
+        new = RecordingJob.objects.exclude(id=old.id).get()
+        assert [p.name for p in new.prayer_texts.all()] == ["Refuge", "Dedication"]  # kept first, then new
+        assert [p.name for p in old.prayer_texts.all()] == ["Heart Sutra", "Refuge"]  # copied, not moved
+        assert first.id not in {p.id for p in new.prayer_texts.all()}
+        # As plain JSON too, when only kept prayers come along.
+        RecordingJob.objects.filter(id=new.id).update(status="cancelled")
+        assert self.create(keep_prayers=[str(first.id)]).status_code == 201
+        assert [p.name for p in RecordingJob.objects.first().prayer_texts.all()] == ["Heart Sutra"]
+
+    def test_prayers_of_another_course_cant_be_kept(self):
+        other = self.make_job(status="cancelled", course_id=CourseKey.from_string("course-v1:Other+x+2026"))
+        prayer = self.add_prayer(other)
+
+        response = self.create(keep_prayers=[str(prayer.id)])
+
+        assert response.status_code == 400
+        assert "no longer there" in response.data["error"]
+        assert RecordingJob.objects.count() == 1
+
+    def test_kept_and_new_prayers_together_are_at_most_five(self):
+        old = self.make_job(status="cancelled")
+        kept = [str(self.add_prayer(old, f"P{n}", n).id) for n in range(3)]
+        payload = self.create_payload(keep_prayers=kept)
+        files = [self.prayer_file(f"{n}.txt") for n in range(3)]
+        assert self.multipart(reverse("course_from_recording:jobs"), payload, files).status_code == 400
+
+    def test_reusing_a_recording_keeps_and_adds_prayers(self):
+        old = self.make_job(status="cancelled", recording_kept=True)
+        old.folder = services.new_job_folder(old)
+        old.save()
+        prayer = self.add_prayer(old)
+        url = reverse("course_from_recording:job-reuse-recording", kwargs={"job_id": old.id})
+        payload = {"consent": True, "details": self.create_payload()["details"], "keep_prayers": [str(prayer.id)]}
+
+        response = self.multipart(url, payload, [self.prayer_file()])
+
+        assert response.status_code == 200
+        new = RecordingJob.objects.exclude(id=old.id).get()
+        assert new.status == "queued"
+        assert [p.name for p in new.prayer_texts.all()] == ["Heart Sutra", "Dedication"]
+
+    def test_reuse_with_a_bad_prayer_file_keeps_the_recording_for_another_try(self):
+        old = self.make_job(status="cancelled", recording_kept=True)
+        url = reverse("course_from_recording:job-reuse-recording", kwargs={"job_id": old.id})
+        payload = {"consent": True, "details": self.create_payload()["details"]}
+
+        assert self.multipart(url, payload, [self.prayer_file("x.pdf")]).status_code == 400
+
+        old.refresh_from_db()
+        assert old.recording_kept and RecordingJob.objects.count() == 1
+        self.s3.copy.assert_not_called()
+
+    def test_reuse_when_the_copy_fails_leaves_no_prayers_behind(self):
+        old = self.make_job(status="cancelled", recording_kept=True)
+        self.s3.copy.side_effect = ClientError({"Error": {"Code": "500"}}, "CopyObject")
+        url = reverse("course_from_recording:job-reuse-recording", kwargs={"job_id": old.id})
+        payload = {"consent": True, "details": self.create_payload()["details"]}
+
+        assert self.multipart(url, payload, [self.prayer_file()]).status_code == 503
+        assert not PrayerText.objects.exists()
+
+    def test_starting_over_keeps_the_prayers(self):
+        job = self.make_job(status="transcript_ready")
+        self.add_prayer(job)
+        self.s3.get_paginator.return_value.paginate.return_value = [{"Contents": []}]
+
+        response = self.start_over(job)
+
+        assert response.status_code == 200
+        assert [prayer["name"] for prayer in response.data["job"]["prayer_texts"]] == ["Heart Sutra"]
 
     # Correcting the transcript
 

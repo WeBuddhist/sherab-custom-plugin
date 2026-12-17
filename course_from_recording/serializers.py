@@ -10,6 +10,7 @@ from django.utils.translation import gettext as _
 from rest_framework import serializers
 
 from .models import SERVICE_STATUSES
+from .prayers import MAX_PRAYER_FILES
 
 ALLOWED_EXTENSIONS = (".mp3", ".wav", ".m4a", ".flac", ".ogg")
 
@@ -48,6 +49,10 @@ class JobCreateSerializer(serializers.Serializer):
     size = serializers.IntegerField(min_value=1)
     consent = serializers.BooleanField()
     details = RecordingDetailsSerializer()
+    # Prayer texts an earlier job of the course had (after a start over), to keep for this one.
+    keep_prayers = serializers.ListField(
+        child=serializers.UUIDField(), required=False, default=list, max_length=MAX_PRAYER_FILES
+    )
 
     def validate_filename(self, value):
         if os.path.splitext(value)[1].lower() not in ALLOWED_EXTENSIONS:
@@ -89,6 +94,9 @@ class ReuseRecordingSerializer(serializers.Serializer):
 
     consent = serializers.BooleanField()
     details = RecordingDetailsSerializer()
+    keep_prayers = serializers.ListField(
+        child=serializers.UUIDField(), required=False, default=list, max_length=MAX_PRAYER_FILES
+    )
 
     validate_consent = JobCreateSerializer.validate_consent
 
@@ -257,13 +265,17 @@ class BuildCourseSerializer(serializers.Serializer):
         return value
 
 
+# The clips a lesson may have: the teacher's Tibetan, chanting and prayers, and the translator.
+AUDIO_TRACKS = ("bo", "recitation", "translator")
+
+
 class LessonAudioSerializer(serializers.Serializer):
     """The clips the service cut for one lesson: track -> path inside the job folder."""
 
     tracks = serializers.DictField(child=serializers.CharField(max_length=512, validators=[validate_result_path]))
 
     def validate_tracks(self, value):
-        unknown = set(value) - {"bo", "translator"}
+        unknown = set(value) - set(AUDIO_TRACKS)
         if unknown:
             raise serializers.ValidationError(_("Unknown audio track: {tracks}.").format(tracks=", ".join(unknown)))
         return value

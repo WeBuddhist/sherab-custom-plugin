@@ -24,7 +24,7 @@ from .views import (
     JobSuggestCourseView,
     JobTranscriptEditView,
 )
-from .views_service import ServiceCourseView, ServiceJobView, ServiceRewrittenLessonsView
+from .views_service import ServiceCourseView, ServiceJobView, ServicePrayersView, ServiceRewrittenLessonsView
 
 app_name = "course_from_recording"
 
@@ -78,5 +78,10 @@ urlpatterns = [
         "api/course-from-recording/v1/service/jobs/<uuid:job_id>/rewritten/",
         ServiceRewrittenLessonsView.as_view(),
         name="service-job-rewritten",
+    ),
+    path(
+        "api/course-from-recording/v1/service/jobs/<uuid:job_id>/prayers/",
+        ServicePrayersView.as_view(),
+        name="service-job-prayers",
     ),
 ]

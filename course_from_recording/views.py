@@ -2,7 +2,8 @@
 Studio API for the "From a teaching recording" tool, used by the studio-extension MFE.
 
     POST api/course-from-recording/v1/jobs/                 -> create a job, returns an S3 upload link (409 while
-                                                               another recording of the course is in progress)
+                                                               another recording of the course is in progress).
+                                                               With prayer files: multipart, the JSON in "data"
     GET  api/course-from-recording/v1/jobs/?course_id=...   -> the course's latest job (or null), and the upload limit
     GET  api/course-from-recording/v1/jobs/<id>/            -> one job, with links to its outputs
     POST api/course-from-recording/v1/jobs/<id>/start/      -> check the upload is in S3, then queue it
@@ -12,7 +13,8 @@ Studio API for the "From a teaching recording" tool, used by the studio-extensio
     POST api/course-from-recording/v1/jobs/<id>/start-over/ -> stop the job and delete its files (the recording too,
                                                                unless keep_recording)
     POST api/course-from-recording/v1/jobs/<id>/reuse-recording/ -> a new job with the recording a started-over job
-                                                                    kept, queued straight away
+                                                                    kept, queued straight away (prayer files as
+                                                                    for a new job)
     POST api/course-from-recording/v1/jobs/<id>/suggest/      -> queue a transcribed job to suggest a course
     PUT  api/course-from-recording/v1/jobs/<id>/course-draft/ -> save the author's changes to the draft course
     POST api/course-from-recording/v1/jobs/<id>/combine/      -> ask the AI to write two neighbouring lessons as one
@@ -26,6 +28,7 @@ Studio API for the "From a teaching recording" tool, used by the studio-extensio
 Course authors only. The studio tool service's own endpoints are in views_service.py.
 """
 
+import json
 import logging
 
 import redis
@@ -37,6 +40,8 @@ from django.utils.decorators import method_decorator
 from django.utils.translation import gettext as _
 from edx_rest_framework_extensions.auth.jwt.authentication import JwtAuthentication
 from rest_framework import status
+from rest_framework.exceptions import ValidationError
+from rest_framework.parsers import JSONParser, MultiPartParser
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -46,8 +51,8 @@ from common.djangoapps.student.auth import has_course_author_access
 from course_partnerships.helpers import get_course_key_or_error
 from xmodule.modulestore.django import modulestore
 
-from . import outline, rewrite, services
-from .models import BUSY_STATUSES, RecordingJob
+from . import outline, prayers, rewrite, services
+from .models import BUSY_STATUSES, PrayerText, RecordingJob
 from .serializers import (
     MAX_SECTION_LESSONS,
     BuildCourseSerializer,
@@ -95,6 +100,52 @@ def busy_response(course_key, job=None):
             status=status.HTTP_409_CONFLICT,
         )
     return None
+
+
+def body_and_prayer_files(request):
+    """
+    The request's JSON body and the prayer files sent with it. With prayer files the request is multipart, and the
+    body is the JSON in its "data" field; without, it is plain JSON.
+    """
+    if not (request.content_type or "").startswith("multipart/"):
+        return request.data, []
+    try:
+        data = json.loads(request.data.get("data") or "{}")
+    except ValueError as error:
+        raise ValidationError({"data": [_("Send the recording's details as JSON.")]}) from error
+    if not isinstance(data, dict):
+        raise ValidationError({"data": [_("Send the recording's details as JSON.")]})
+    return data, request.FILES.getlist("prayer_files")
+
+
+def prayers_for_new_job(course_key, keep_ids, files):
+    """
+    The prayer texts a new job of the course starts with: those of an earlier job the author keeps (``keep_ids``,
+    after a start over), then the uploaded files, read and checked. Returns (kept, read, None), or a 400 Response
+    for the author as the last item. Nothing is saved yet: the job is created only if every file can be used.
+    """
+    ids = list(dict.fromkeys(keep_ids))
+    kept = sorted(PrayerText.objects.filter(id__in=ids, job__course_id=course_key), key=lambda p: ids.index(p.id))
+    if len(kept) != len(ids):
+        return None, None, Response(
+            {"error": _("A prayer file from last time is no longer there. Remove it, then try again."),
+             "field": "prayer_files"},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    try:
+        read = prayers.read_prayer_files(files, kept=len(kept))
+    except prayers.PrayerFileError as error:
+        return None, None, Response({"error": str(error), "field": "prayer_files"}, status=status.HTTP_400_BAD_REQUEST)
+    return kept, read, None
+
+
+def save_prayers(job, kept, read):
+    """The new job's prayer texts: copies of the kept ones, then the uploaded ones, in that order."""
+    rows = [(p.name, p.filename, p.text, p.syllables) for p in kept] + list(read)
+    PrayerText.objects.bulk_create(
+        PrayerText(job=job, name=name, filename=filename, text=text, syllables=syllables, position=position)
+        for position, (name, filename, text, syllables) in enumerate(rows)
+    )
 
 
 def stale_draft_response(request, job):
@@ -146,6 +197,10 @@ def serialize_job(job):
         "draft_revision": job.draft_revision,
         # What SherabAI wrote for the lessons it wrote again, to reset one to (the rest are in course_suggestion).
         "rewritten_texts": rewrite.suggested_texts(job),
+        # The prayers recited in the recording, from the author's files (names only: the texts can be long).
+        "prayer_texts": [
+            {"id": str(prayer["id"]), "name": prayer["name"]} for prayer in job.prayer_texts.values("id", "name")
+        ],
         "created": job.created.isoformat(),
         "modified": job.modified.isoformat(),
     }
@@ -222,6 +277,8 @@ class AuthorAPIView(APIView):
 class JobsView(AuthorAPIView):
     """Create a job, or read a course's latest one."""
 
+    parser_classes = (JSONParser, MultiPartParser)
+
     def get(self, request):
         course_key, error = get_course_key_or_error(request.query_params.get("course_id"))
         if error:
@@ -239,7 +296,8 @@ class JobsView(AuthorAPIView):
         })
 
     def post(self, request):
-        serializer = JobCreateSerializer(data=request.data)
+        body, prayer_files = body_and_prayer_files(request)
+        serializer = JobCreateSerializer(data=body)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
@@ -253,15 +311,20 @@ class JobsView(AuthorAPIView):
         busy = busy_response(course_key)
         if busy:
             return busy
+        kept, read, error = prayers_for_new_job(course_key, data["keep_prayers"], prayer_files)
+        if error:
+            return error
 
-        job = RecordingJob.objects.create(
-            course_id=course_key,
-            user=request.user,
-            metadata=data["details"],
-            original_filename=data["filename"],
-            content_type=data["content_type"],
-            file_size=data["size"],
-        )
+        with transaction.atomic():
+            job = RecordingJob.objects.create(
+                course_id=course_key,
+                user=request.user,
+                metadata=data["details"],
+                original_filename=data["filename"],
+                content_type=data["content_type"],
+                file_size=data["size"],
+            )
+            save_prayers(job, kept, read)
         return Response(
             {
                 "job": serialize_job(job),
@@ -435,12 +498,18 @@ class JobStartOverView(AuthorAPIView):
 class JobReuseRecordingView(AuthorAPIView):
     """A new job for the recording a started-over job kept, with the author's details; queued straight away."""
 
+    parser_classes = (JSONParser, MultiPartParser)
+
     def post(self, request, job_id):
         old, error = self.get_job(request, job_id)
         if error:
             return error
-        serializer = ReuseRecordingSerializer(data=request.data)
+        body, prayer_files = body_and_prayer_files(request)
+        serializer = ReuseRecordingSerializer(data=body)
         serializer.is_valid(raise_exception=True)
+        kept, read, error = prayers_for_new_job(old.course_id, serializer.validated_data["keep_prayers"], prayer_files)
+        if error:
+            return error
 
         # Claim the recording (locked), so two requests at once can't both start a job with it.
         with transaction.atomic():
@@ -463,6 +532,7 @@ class JobReuseRecordingView(AuthorAPIView):
                 content_type=old.content_type,
                 file_size=old.file_size,
             )
+            save_prayers(job, kept, read)
         try:
             services.move_recording(old, job)
         except (BotoCoreError, ClientError):
