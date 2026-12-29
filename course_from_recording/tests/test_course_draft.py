@@ -12,6 +12,7 @@ from unittest import mock
 import redis
 from botocore.exceptions import ClientError
 from django.core.cache import cache
+from django.core.management import CommandError, call_command
 from django.test import SimpleTestCase, override_settings
 from django.urls import reverse
 from opaque_keys.edx.keys import UsageKey
@@ -19,12 +20,12 @@ from rest_framework.test import APIClient
 
 from ai_course_creator.services import course_builder, llm_client
 from common.djangoapps.student.tests.factories import UserFactory
-from course_from_recording import course
+from course_from_recording import course, services
 from course_from_recording.models import RecordingJob
 from course_from_recording.tests import views_outside_transactions
 from xmodule.modulestore.django import modulestore
 from xmodule.modulestore.tests.django_utils import ModuleStoreTestCase
-from xmodule.modulestore.tests.factories import CourseFactory
+from xmodule.modulestore.tests.factories import BlockFactory, CourseFactory
 
 PUBLIC_URL = "https://public-assets.s3.ap-south-1.amazonaws.com"
 CONFIG = {
@@ -85,6 +86,30 @@ def a_draft():
     }
 
 
+def a_long_draft(lessons):
+    """A draft of two sections with ``lessons`` lessons in all, one transcript line each."""
+    made = [lesson(f"l{n}", f"སློབ་ཚན་{n}", n, n, float(n), n + 1.0) for n in range(lessons)]
+    half = lessons // 2
+    return {
+        "version": 1,
+        "course_title": "གསུང་ཆོས།",
+        "sections": [
+            {"id": "s1", "title": "ལེའུ་དང་པོ།", "lessons": made[:half]},
+            {"id": "s2", "title": "ལེའུ་གཉིས་པ།", "lessons": made[half:]},
+        ],
+    }
+
+
+def add_section(course, title, lessons=()):
+    """A section already in the course: ``lessons`` are (title, page title, page html) subsections."""
+    chapter = BlockFactory.create(parent=course, category="chapter", display_name=title)
+    for lesson_title, page_title, html in lessons:
+        sequential = BlockFactory.create(parent=chapter, category="sequential", display_name=lesson_title)
+        vertical = BlockFactory.create(parent=sequential, category="vertical", display_name=page_title)
+        BlockFactory.create(parent=vertical, category="html", display_name=page_title, data=html)
+    return chapter
+
+
 def not_found(*_args, **_kwargs):
     raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
 
@@ -143,6 +168,27 @@ class AuthorDraftAPITest(CourseDraftTestCase):
         assert response.data["job"]["status"] == "queued"
         self.redis.lpush.assert_called_once_with("studio_tool_service:jobs", f"course_from_recording:{job.id}")
 
+    def test_suggesting_keeps_what_the_course_already_has(self):
+        add_section(self.course, "༡། ཐོག་མ།", [("སྐྱབས་འགྲོ།", course.LABELS["key_points"],
+                                              f"<h3>{course.LABELS['summary']}</h3><p>སྐྱབས་འགྲོའི་བསྡུས་དོན།</p>")])
+        job = self.make_job(status="transcript_ready", course_draft={})
+
+        assert self.call("job-suggest", job).status_code == 200
+
+        job.refresh_from_db()
+        assert job.course_context == {
+            "course_name": self.course.display_name,
+            "sections": [{"title": "༡། ཐོག་མ།", "lessons": [
+                {"title": "སྐྱབས་འགྲོ།", "summary": "སྐྱབས་འགྲོའི་བསྡུས་དོན།"}
+            ]}],
+        }
+
+    def test_a_new_course_has_nothing_to_continue(self):
+        job = self.make_job(status="transcript_ready", course_draft={})
+        assert self.call("job-suggest", job).status_code == 200
+        job.refresh_from_db()
+        assert job.course_context == {}
+
     def test_suggesting_only_from_a_checked_transcript(self):
         for status in ("transcribing", "course_draft_ready", "course_ready"):
             assert self.call("job-suggest", self.make_job(status=status)).status_code == 409
@@ -171,17 +217,105 @@ class AuthorDraftAPITest(CourseDraftTestCase):
         assert job.course_draft["sections"][0]["lessons"][0]["mcq"][0]["answer"] == 2
         assert job.course_draft["sections"][0]["lessons"][0]["reflection"] == ["བསམ་ཞིབ་གཅིག་པུ།"]
 
+    def test_the_author_makes_it_one_section_and_back(self):
+        job = self.make_job()
+        draft = {**a_draft(), "single_section": True, "course_title": "སྐྱབས་འགྲོ་དང་བསྔོ་བ།"}
+
+        assert self.call("job-course-draft", job, "put", draft).status_code == 200
+        job.refresh_from_db()
+        assert (job.course_draft["single_section"], job.course_draft["course_title"]) == (True, "སྐྱབས་འགྲོ་དང་བསྔོ་བ།")
+        assert len(job.course_draft["sections"]) == 2  # the suggested sections stay, to switch back to
+
+        assert self.call("job-course-draft", job, "put", {**draft, "single_section": False}).status_code == 200
+        job.refresh_from_db()
+        assert job.course_draft["single_section"] is False
+
+    def test_one_section_needs_a_title(self):
+        job = self.make_job()
+        draft = {**a_draft(), "single_section": True, "course_title": "  "}
+        assert self.call("job-course-draft", job, "put", draft).status_code == 400
+
+    def test_one_section_holds_at_most_fifty_kept_lessons(self):
+        job = self.make_job(course_draft=a_long_draft(51))
+        draft = {**a_long_draft(51), "single_section": True}
+
+        assert self.call("job-course-draft", job, "put", draft).status_code == 400
+
+        draft["sections"][0]["lessons"][0]["include"] = False  # lessons switched off don't count
+        assert self.call("job-course-draft", job, "put", draft).status_code == 200
+
     def test_lessons_cant_be_moved_added_or_removed(self):
         job = self.make_job()
-        moved, added, removed = a_draft(), a_draft(), a_draft()
+        moved, added, removed, reordered = a_draft(), a_draft(), a_draft(), a_draft()
         moved["sections"][0]["lessons"][0]["last_line"] = 2
         added["sections"][1]["lessons"].append(lesson("s2-l2", "གསར་པ།", 8, 9, 90.0, 99.0))
         removed["sections"].pop()
+        # The last lesson put first, in a section of its own: out of the order of the teaching.
+        reordered["sections"] = [
+            {"id": "s0", "title": "ཐོག་མ།", "lessons": reordered["sections"][1]["lessons"]},
+            reordered["sections"][0],
+        ]
 
-        for draft in (moved, added, removed):
+        for draft in (moved, added, removed, reordered):
             assert self.call("job-course-draft", job, "put", draft).status_code == 400
         job.refresh_from_db()
         assert job.course_draft == a_draft()
+
+    def test_the_author_starts_a_new_section_at_a_lesson(self):
+        job = self.make_job()
+        draft = a_draft()
+        first = draft["sections"][0]
+        draft["sections"][:1] = [
+            {**first, "lessons": first["lessons"][:1]},
+            {"id": "new-1", "title": "ལེའུ་གསར་པ།", "lessons": first["lessons"][1:]},
+        ]
+
+        assert self.call("job-course-draft", job, "put", draft).status_code == 200
+        job.refresh_from_db()
+        assert [section["id"] for section in job.course_draft["sections"]] == ["s1", "new-1", "s2"]
+        assert [lesson["id"] for lesson in job.course_draft["sections"][1]["lessons"]] == ["s1-l2"]
+
+    def test_the_author_merges_two_sections(self):
+        job = self.make_job()
+        draft = a_draft()
+        draft["sections"] = [{**draft["sections"][0], "lessons": [
+            lesson for section in draft["sections"] for lesson in section["lessons"]
+        ]}]
+
+        assert self.call("job-course-draft", job, "put", draft).status_code == 200
+        job.refresh_from_db()
+        assert [lesson["id"] for lesson in job.course_draft["sections"][0]["lessons"]] == ["s1-l1", "s1-l2", "s2-l1"]
+
+    def test_the_author_moves_a_lesson_into_the_next_section(self):
+        job = self.make_job()
+        draft = a_draft()
+        last = draft["sections"][0]["lessons"].pop()
+        draft["sections"][1]["lessons"].insert(0, last)
+
+        assert self.call("job-course-draft", job, "put", draft).status_code == 200
+        job.refresh_from_db()
+        assert [lesson["id"] for lesson in job.course_draft["sections"][1]["lessons"]] == ["s1-l2", "s2-l1"]
+
+    def test_a_section_cant_be_left_empty(self):
+        job = self.make_job()
+        draft = a_draft()
+        draft["sections"].append({"id": "empty", "title": "སྟོང་པ།", "lessons": []})
+
+        assert self.call("job-course-draft", job, "put", draft).status_code == 400
+
+    def test_a_regrouped_draft_is_written_in_its_new_sections(self):
+        draft = a_draft()
+        draft["sections"][0]["lessons"][1]["include"] = True
+        first = draft["sections"][0]
+        draft["sections"][:1] = [
+            {**first, "lessons": first["lessons"][:1]},
+            {"id": "new-1", "title": "ལེའུ་གསར་པ།", "lessons": first["lessons"][1:]},
+        ]
+
+        written = course.build_course_json(draft, [], {}, {}, "ལོ་ཙཱ་བ།")
+
+        assert [len(section["subsections"]) for section in written["sections"]] == [1, 1, 1]
+        assert written["sections"][1]["title"].endswith("ལེའུ་གསར་པ།")
 
     def test_a_question_needs_different_options_and_a_real_answer(self):
         job = self.make_job()
@@ -280,6 +414,11 @@ class ServiceDraftAPITest(CourseDraftTestCase):
         data = self.client.get(self.url(job)).data
         assert (data["course_approved"], data["course_draft"]) == (True, a_draft())
 
+    def test_the_service_reads_what_the_course_already_had(self):
+        context = {"course_name": "Demo", "sections": [{"title": "༡། ཐོག་མ།", "lessons": []}]}
+        job = self.make_job(status="suggesting", course_context=context)
+        assert self.client.get(self.url(job)).data["course_context"] == context
+
     def test_cutting_and_writing_are_running_steps(self):
         job = self.make_job(status="queued")
         for step in ("cutting_audio", "writing_course"):
@@ -319,7 +458,7 @@ class WriteCourseTest(CourseDraftTestCase):
         assert len(job.course_sections) == 2
 
         first, second = (self.block(key) for key in job.course_sections)
-        assert (first.display_name, second.display_name) == ("ལེའུ་དང་པོ།", "ལེའུ་གཉིས་པ།")
+        assert (first.display_name, second.display_name) == ("༡། ལེའུ་དང་པོ།", "༢། ལེའུ་གཉིས་པ།")
         # The lesson switched off is left out.
         assert [sub.display_name for sub in first.get_children()] == ["སྐྱབས་འགྲོ།"]
         units = first.get_children()[0].get_children()
@@ -354,6 +493,39 @@ class WriteCourseTest(CourseDraftTestCase):
         # Nothing is published. (Sections and subsections are always "published" containers in Open edX; the
         # pages inside them stay drafts, so learners see none of it until an author publishes.)
         assert not any(self.store.has_published_version(unit) for unit in units)
+
+    def test_sections_are_numbered_on_from_the_course(self):
+        for title in ("ཀ", "ཁ", "ག", "ང"):
+            add_section(self.course, title)
+        job = self.make_job(status="writing_course")
+
+        assert self.write(job).data["status"] == "course_ready"
+
+        titles = [chapter.display_name for chapter in self.store.get_course(self.course.id).get_children()]
+        assert titles == ["ཀ", "ཁ", "ག", "ང", "༥། ལེའུ་དང་པོ།", "༦། ལེའུ་གཉིས་པ།"]
+
+    def test_a_section_with_no_kept_lesson_takes_no_number(self):
+        draft = a_draft()
+        draft["sections"][0]["lessons"][0]["include"] = False
+        job = self.make_job(status="writing_course", course_draft=draft)
+
+        self.write(job, {"s2-l1": self.AUDIO["s2-l1"]})
+
+        job.refresh_from_db()
+        assert [self.block(key).display_name for key in job.course_sections] == ["༡། ལེའུ་གཉིས་པ།"]
+
+    def test_one_section_holds_every_kept_lesson(self):
+        add_section(self.course, "ཀ")
+        draft = {**a_draft(), "single_section": True, "course_title": "སྐྱབས་འགྲོ་དང་བསྔོ་བ།"}
+        job = self.make_job(status="writing_course", course_draft=draft)
+
+        assert self.write(job).data["status"] == "course_ready"
+
+        job.refresh_from_db()
+        assert len(job.course_sections) == 1
+        section = self.block(job.course_sections[0])
+        assert section.display_name == "༢། སྐྱབས་འགྲོ་དང་བསྔོ་བ།"
+        assert [sub.display_name for sub in section.get_children()] == ["སྐྱབས་འགྲོ།", "བསྔོ་བ།"]
 
     def test_the_clips_are_copied_to_the_public_bucket(self):
         job = self.make_job(status="writing_course")
@@ -421,6 +593,72 @@ class WriteCourseTest(CourseDraftTestCase):
         assert job.error == "The audio of some lessons is missing: s2-l1."
         assert self.store.get_course(self.course.id).children == []
 
+    def test_chanting_and_prayers_come_first_on_the_listen_page(self):
+        job = self.make_job(status="writing_course")
+        audio = {**self.AUDIO, "s1-l1": {"tracks": {
+            **self.AUDIO["s1-l1"]["tracks"], "recitation": "5-lessons/lesson-1-1_recitation.mp3",
+        }}}
+
+        assert self.write(job, audio).data["status"] == "course_ready"
+
+        job.refresh_from_db()
+        first, second = (self.block(key) for key in job.course_sections)
+        listen = first.get_children()[0].get_children()[0].get_children()[0].data
+        heading = f"<h3>{course.LABELS['recitation']}</h3>"
+        # Under its own heading, before the teacher's Tibetan track.
+        assert heading in listen
+        assert listen.index(heading) < listen.index("lesson-1-1_recitation.mp3") < listen.index("lesson-1-1_bo.mp3")
+        # A lesson without chanting has no recitation part.
+        listen_2 = second.get_children()[0].get_children()[0].get_children()[0].data
+        assert heading not in listen_2 and "recitation" not in listen_2
+        # The clip is copied to the public bucket like the others.
+        folder = job.folder.split("/course-from-recording/")[1]
+        copied = {call.kwargs["Key"] for call in self.s3.copy_object.call_args_list}
+        assert f"course-audio/{folder}/lesson-1-1_recitation.mp3" in copied
+
+    def test_the_prayers_matched_to_the_chanting_are_under_its_audio(self):
+        def chanting(start, end, prayer=None):
+            return {"start": start, "end": end, "speaker": "chanting", "text": "ཀ་ཀ།", "warnings": [],
+                    **({"prayer": prayer} if prayer else {})}
+
+        # The second lesson (70-90 s) ends with chanting: two lines of one prayer, a weak match, and no match.
+        lines = TRANSCRIPT[:7] + [
+            chanting(80.0, 83.0, {"name": "Heart Sutra", "text": "ཤེས་རབ། །\nཕ་རོལ།", "score": 0.9, "weak": False}),
+            chanting(83.0, 85.0, {"name": "Heart Sutra", "text": "སྙིང་པོ།", "score": 0.8, "weak": False}),
+            chanting(85.0, 87.0, {"name": "Dedication", "text": "བསྔོ་བ།", "score": 0.4, "weak": True}),
+            chanting(87.0, 89.0),
+        ]
+        self.s3.get_object.side_effect = lambda **_: {"Body": io.BytesIO(json.dumps(lines).encode())}
+        job = self.make_job(status="writing_course")
+        audio = {**self.AUDIO, "s2-l1": {"tracks": {
+            "bo": "5-lessons/lesson-2-1_bo.mp3", "recitation": "5-lessons/lesson-2-1_recitation.mp3",
+        }}}
+
+        assert self.write(job, audio).data["status"] == "course_ready"
+
+        job.refresh_from_db()
+        first, second = (self.block(key) for key in job.course_sections)
+        listen = second.get_children()[0].get_children()[0].get_children()[0].data
+        # One block per prayer, its verse lines kept.
+        assert '<h4>Heart Sutra</h4>\n<div lang="bo">\n<p>ཤེས་རབ། །<br>\nཕ་རོལ། སྙིང་པོ།</p>\n</div>' in listen
+        assert listen.index("lesson-2-1_recitation.mp3") < listen.index("Heart Sutra") < listen.index("lesson-2-1_bo")
+        assert "Dedication" not in listen and "བསྔོ་བ།" not in listen  # a weak match isn't shown to learners
+        # The first lesson has no chanting: no recitation part.
+        listen_1 = first.get_children()[0].get_children()[0].get_children()[0].data
+        assert course.LABELS["recitation"] not in listen_1
+
+    def test_an_unknown_track_is_refused(self):
+        job = self.make_job(status="writing_course")
+        tracks = {"bo": "5-lessons/lesson-2-1_bo.mp3", "music": "5-lessons/lesson-2-1_music.mp3"}
+        audio = {**self.AUDIO, "s2-l1": {"tracks": tracks}}
+
+        views_outside_transactions(self)
+        response = self.write(job, audio)
+
+        assert response.status_code == 400
+        assert "Unknown audio track: music." in str(response.data)
+        assert self.s3.copy_object.call_count == 0  # nothing was copied or written
+
     def test_a_course_still_being_written_is_not_written_again(self):
         job = self.make_job(status="writing_course")
         lock = f"course_from_recording:writing_course:{job.id}"
@@ -461,6 +699,76 @@ class WriteCourseTest(CourseDraftTestCase):
         assert job.status == "cancelled"
         assert len(job.course_sections) == 2  # the sections written stay in the course, and are on record
 
+    def files_in_folder(self, job, *paths):
+        self.s3.get_paginator.return_value.paginate.return_value = [
+            {"Contents": [{"Key": f"{services.job_folder(job)}/{path}"} for path in paths]}
+        ]
+
+    def deleted_keys(self):
+        return sorted(
+            item["Key"] for call in self.s3.delete_objects.call_args_list for item in call.kwargs["Delete"]["Objects"]
+        )
+
+    def test_once_written_the_jobs_own_files_are_deleted_recording_and_all(self):
+        job = self.make_job(
+            status="writing_course",
+            speaker_groups=[{"group": "1", "minutes": 3.0, "samples": ["1-voices/samples/voice-1_sample-1.mp3"]}],
+        )
+        self.files_in_folder(job, "0-original/teaching.mp3", "3-transcript/transcript.json", "5-lessons/a_bo.mp3")
+
+        assert self.write(job).data["status"] == "course_ready"
+
+        folder = services.job_folder(job)
+        assert self.deleted_keys() == [
+            f"{folder}/0-original/teaching.mp3",
+            f"{folder}/3-transcript/transcript.json",
+            f"{folder}/5-lessons/a_bo.mp3",
+        ]
+        # Only the job's own folder, in the tool's bucket: the course's clips were copied to the public one.
+        paginate = self.s3.get_paginator.return_value.paginate
+        paginate.assert_called_once_with(Bucket="private-bucket", Prefix=f"{folder}/")
+        assert self.s3.copy_object.call_args.kwargs["Bucket"] == "public-assets"
+        job.refresh_from_db()
+        assert (job.results, job.speaker_groups, job.recording_kept) == ({}, [], False)
+        assert len(job.course_sections) == 2
+
+    def test_files_that_could_not_be_deleted_are_deleted_when_the_service_calls_again(self):
+        job = self.make_job(status="writing_course")
+        self.files_in_folder(job, "0-original/teaching.mp3")
+        self.s3.delete_objects.side_effect = ClientError({"Error": {"Code": "500"}}, "DeleteObjects")
+
+        response = self.write(job)
+
+        assert (response.status_code, response.data["status"]) == (200, "course_ready")  # the course is fine
+        job.refresh_from_db()
+        assert job.results  # still on record, so they are deleted next time
+
+        self.s3.delete_objects.side_effect = None
+        assert self.write(job).data["status"] == "course_ready"
+        job.refresh_from_db()
+        assert job.results == {}
+        assert self.s3.delete_objects.call_count == 2
+
+    def test_files_s3_refuses_to_delete_stay_on_record(self):
+        # S3 answers 200 and lists the files it kept, e.g. when Studio's key may not delete.
+        job = self.make_job(status="writing_course")
+        self.files_in_folder(job, "0-original/teaching.mp3")
+        self.s3.delete_objects.return_value = {
+            "Errors": [{"Key": f"{services.job_folder(job)}/0-original/teaching.mp3", "Code": "AccessDenied"}]
+        }
+
+        assert self.write(job).data["status"] == "course_ready"
+        job.refresh_from_db()
+        assert job.results  # so the command tries again
+
+    def test_a_failed_write_keeps_the_files_for_retry(self):
+        job = self.make_job(status="writing_course")
+        with mock.patch("course_from_recording.views_service.write_course", side_effect=RuntimeError("boom")):
+            assert self.write(job).data["status"] == "failed"
+        self.s3.delete_objects.assert_not_called()
+        job.refresh_from_db()
+        assert job.results
+
     def test_a_failed_page_removes_everything_written(self):
         job = self.make_job(status="writing_course")
         real = course_builder._create_component  # pylint: disable=protected-access
@@ -481,6 +789,32 @@ class WriteCourseTest(CourseDraftTestCase):
         with mock.patch("course_from_recording.views_service.write_course", side_effect=RuntimeError("boom")):
             response = self.write(job)
         assert (response.status_code, response.data["status"]) == (200, "failed")
+
+
+class RecitationTextsTest(SimpleTestCase):
+    @staticmethod
+    def line(start, speaker="chanting", name=None, text="ཀ།", weak=False, verse_end=False):
+        prayer = {"name": name, "text": text, "score": 0.9, "weak": weak, "verse_end": verse_end} if name else None
+        return {"start": start, "end": start + 1, "speaker": speaker, **({"prayer": prayer} if prayer else {})}
+
+    def test_neighbouring_lines_of_a_prayer_are_one_and_a_pause_does_not_end_it(self):
+        lines = [self.line(0, name="A", text="ཀ།"), self.line(1, "no speech"), self.line(2, name="A", text="ཁ།"),
+                 self.line(3, name="B", text="ག།"), self.line(4, "teacher"), self.line(5, name="B", text="ང།")]
+        assert course.recitation_texts(lines, 0, 10) == [("A", "ཀ། ཁ།"), ("B", "ག།"), ("B", "ང།")]
+
+    def test_a_line_that_ends_a_verse_puts_the_next_on_a_line_of_its_own(self):
+        lines = [self.line(0, name="A", text="ཀ།"), self.line(1, name="A", text="ཁ།", verse_end=True),
+                 self.line(2, name="A", text="ག།"), self.line(3, name="A", text="ང།", verse_end=True)]
+        assert course.recitation_texts(lines, 0, 10) == [("A", "ཀ། ཁ།\nག། ང།")]
+        assert "<p>ཀ། ཁ།<br>\nག། ང།</p>" in course.listen_html({}, "", [], course.recitation_texts(lines, 0, 10))
+
+    def test_only_lines_in_the_lesson_and_good_matches(self):
+        lines = [self.line(0, name="A"), self.line(5, name="B"), self.line(6, name="C", weak=True), self.line(7),
+                 self.line(9, name="D")]
+        assert course.recitation_texts(lines, 5, 9) == [("B", "ཀ།")]
+
+    def test_a_transcript_from_before_prayer_texts_has_none(self):
+        assert course.recitation_texts(TRANSCRIPT, 0, 90) == []
 
 
 class TeacherParagraphsTest(SimpleTestCase):
@@ -578,3 +912,56 @@ def test_draft_fixture_is_valid():
 
     serializer = CourseDraftSerializer(data=deepcopy(a_draft()))
     assert serializer.is_valid(), serializer.errors
+
+
+class DeleteFinishedRecordingFilesTest(CourseDraftTestCase):
+    """The delete_finished_recording_files command."""
+
+    def run_command(self, *args):
+        out = io.StringIO()
+        call_command("delete_finished_recording_files", *args, stdout=out)
+        return out.getvalue()
+
+    def listed_folders(self):
+        return sorted(
+            call.kwargs["Prefix"] for call in self.s3.get_paginator.return_value.paginate.call_args_list
+        )
+
+    def test_deletes_the_files_of_finished_recordings_only(self):
+        finished = self.make_job(status="course_ready")
+        already_done = self.make_job(status="course_ready", results={})
+        in_progress = self.make_job(status="course_draft_ready")
+        self.s3.get_paginator.return_value.paginate.return_value = [{"Contents": [{"Key": "some/file.mp3"}]}]
+
+        output = self.run_command()
+
+        assert self.listed_folders() == [f"{services.job_folder(finished)}/"]
+        assert "Deleted the files of 1 finished recordings." in output
+        for job, results in ((finished, {}), (already_done, {}), (in_progress, in_progress.results)):
+            job.refresh_from_db()
+            assert job.results == results
+
+    def test_dry_run_deletes_nothing(self):
+        job = self.make_job(status="course_ready")
+
+        output = self.run_command("--dry-run")
+
+        assert services.job_folder(job) in output
+        self.s3.delete_objects.assert_not_called()
+        job.refresh_from_db()
+        assert job.results
+
+    def test_folders_it_could_not_delete_fail_the_command_and_stay_on_record(self):
+        job = self.make_job(status="course_ready")
+        self.s3.get_paginator.return_value.paginate.return_value = [{"Contents": [{"Key": "some/file.mp3"}]}]
+        self.s3.delete_objects.return_value = {"Errors": [{"Key": "some/file.mp3", "Code": "AccessDenied"}]}
+
+        with self.assertRaises(CommandError):
+            self.run_command()
+        job.refresh_from_db()
+        assert job.results
+
+    def test_nothing_to_do(self):
+        self.make_job(status="course_ready", results={})
+        assert "No finished recordings have files left." in self.run_command()
+        self.s3.get_paginator.assert_not_called()

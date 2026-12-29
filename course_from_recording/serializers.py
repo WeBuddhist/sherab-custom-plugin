@@ -10,6 +10,7 @@ from django.utils.translation import gettext as _
 from rest_framework import serializers
 
 from .models import SERVICE_STATUSES
+from .prayers import MAX_PRAYER_FILES
 
 ALLOWED_EXTENSIONS = (".mp3", ".wav", ".m4a", ".flac", ".ogg")
 
@@ -48,6 +49,10 @@ class JobCreateSerializer(serializers.Serializer):
     size = serializers.IntegerField(min_value=1)
     consent = serializers.BooleanField()
     details = RecordingDetailsSerializer()
+    # Prayer texts an earlier job of the course had (after a start over), to keep for this one.
+    keep_prayers = serializers.ListField(
+        child=serializers.UUIDField(), required=False, default=list, max_length=MAX_PRAYER_FILES
+    )
 
     def validate_filename(self, value):
         if os.path.splitext(value)[1].lower() not in ALLOWED_EXTENSIONS:
@@ -89,6 +94,9 @@ class ReuseRecordingSerializer(serializers.Serializer):
 
     consent = serializers.BooleanField()
     details = RecordingDetailsSerializer()
+    keep_prayers = serializers.ListField(
+        child=serializers.UUIDField(), required=False, default=list, max_length=MAX_PRAYER_FILES
+    )
 
     validate_consent = JobCreateSerializer.validate_consent
 
@@ -129,24 +137,29 @@ class MultipleChoiceSerializer(serializers.Serializer):
         return {**attrs, "options": options}
 
 
-class LessonSerializer(serializers.Serializer):
+class LessonContentSerializer(serializers.Serializer):
+    """What the AI writes for a lesson: its title, summary, key points and questions."""
+
+    title = serializers.CharField(max_length=255)
+    summary = serializers.CharField(max_length=5000, allow_blank=True)
+    key_points = serializers.ListField(child=serializers.CharField(max_length=1000), max_length=10)
+    mcq = MultipleChoiceSerializer(many=True, max_length=10)
+    reflection = serializers.ListField(child=serializers.CharField(max_length=1000), max_length=10)
+
+
+class LessonSerializer(LessonContentSerializer):
     """
     One lesson (a subsection in the course). ``first_line``/``last_line`` are line numbers in the
     service's 3-transcript/transcript.json (the same numbers as transcript_edits); start/end are seconds.
     """
 
     id = serializers.CharField(max_length=32)
-    title = serializers.CharField(max_length=255)
     include = serializers.BooleanField(default=True)
     first_line = serializers.IntegerField(min_value=0)
     last_line = serializers.IntegerField(min_value=0)
     start = serializers.FloatField(min_value=0)
     end = serializers.FloatField(min_value=0)
     minutes = serializers.FloatField(min_value=0)
-    summary = serializers.CharField(max_length=5000, allow_blank=True)
-    key_points = serializers.ListField(child=serializers.CharField(max_length=1000), max_length=10)
-    mcq = MultipleChoiceSerializer(many=True, max_length=10)
-    reflection = serializers.ListField(child=serializers.CharField(max_length=1000), max_length=10)
 
     def validate(self, attrs):
         if attrs["first_line"] > attrs["last_line"] or attrs["start"] >= attrs["end"]:
@@ -154,10 +167,13 @@ class LessonSerializer(serializers.Serializer):
         return attrs
 
 
+MAX_SECTION_LESSONS = 50
+
+
 class SectionSerializer(serializers.Serializer):
     id = serializers.CharField(max_length=32)
     title = serializers.CharField(max_length=255)
-    lessons = LessonSerializer(many=True, min_length=1, max_length=50)
+    lessons = LessonSerializer(many=True, min_length=1, max_length=MAX_SECTION_LESSONS)
 
 
 class CourseDraftSerializer(serializers.Serializer):
@@ -166,10 +182,20 @@ class CourseDraftSerializer(serializers.Serializer):
     version = serializers.IntegerField(min_value=1, max_value=1)
     course_title = serializers.CharField(max_length=255, allow_blank=True)
     sections = SectionSerializer(many=True, min_length=1, max_length=30)
+    # The author's choice: write the recording as one section, titled course_title, instead of the sections
+    # the service suggested. The sections stay as they are in the draft, so it can be switched back.
+    single_section = serializers.BooleanField(default=False)
 
     def validate(self, attrs):
         ids = [section["id"] for section in attrs["sections"]]
         lessons = [lesson for section in attrs["sections"] for lesson in section["lessons"]]
+        if attrs["single_section"]:
+            if not attrs["course_title"].strip():
+                raise serializers.ValidationError(_("Give the section a title."))
+            if len([lesson for lesson in lessons if lesson["include"]]) > MAX_SECTION_LESSONS:
+                raise serializers.ValidationError(
+                    _("One section can have at most {count} lessons.").format(count=MAX_SECTION_LESSONS)
+                )
         ids += [lesson["id"] for lesson in lessons]
         if len(set(ids)) != len(ids):
             raise serializers.ValidationError(_("Each section and lesson needs its own id."))
@@ -180,22 +206,54 @@ class CourseDraftSerializer(serializers.Serializer):
         return attrs
 
 
-def draft_structure(draft):
-    """What the author may not change: the sections and lessons, their ids and where each lesson is."""
+def draft_lessons(draft):
+    """
+    What the author may not change: the lessons, in the order of the teaching, with their ids and where each is
+    in the recording. Which section each lesson is in may change: the author may start a new section at a
+    lesson, merge two sections, or move a lesson across the line between two neighbouring sections.
+    """
     return [
-        (
-            section["id"],
-            [
-                (lesson["id"], lesson["first_line"], lesson["last_line"], lesson["start"], lesson["end"])
-                for lesson in section["lessons"]
-            ],
-        )
+        (lesson["id"], lesson["first_line"], lesson["last_line"], lesson["start"], lesson["end"])
         for section in draft.get("sections", [])
+        for lesson in section["lessons"]
     ]
 
 
 def included_lessons(draft):
     return [lesson for section in draft.get("sections", []) for lesson in section["lessons"] if lesson["include"]]
+
+
+class CombineLessonsSerializer(serializers.Serializer):
+    """The author asks to combine two neighbouring lessons, with the draft as their page has it now."""
+
+    lessons = serializers.ListField(child=serializers.CharField(max_length=32), min_length=2, max_length=2)
+    course_draft = CourseDraftSerializer()
+
+
+class SplitLessonSerializer(serializers.Serializer):
+    """The author asks to split a lesson in two before a line of its transcript, with the draft as their page has
+    it now."""
+
+    lesson = serializers.CharField(max_length=32)
+    line = serializers.IntegerField(min_value=1)
+    course_draft = CourseDraftSerializer()
+
+
+class MoveLineSerializer(SplitLessonSerializer):
+    """The author asks to move the line between a lesson and the next one, so the next starts at ``line``."""
+
+
+class RewrittenLessonsSerializer(serializers.Serializer):
+    """The service's answer to a request to write lessons again: the lessons it wrote, or why it couldn't."""
+
+    id = serializers.CharField(max_length=64)
+    lessons = LessonContentSerializer(many=True, required=False, min_length=1, max_length=2)
+    error = serializers.CharField(max_length=1000, required=False)
+
+    def validate(self, attrs):
+        if ("lessons" in attrs) == ("error" in attrs):
+            raise serializers.ValidationError(_("Send either the lessons written or an error."))
+        return attrs
 
 
 class BuildCourseSerializer(serializers.Serializer):
@@ -207,13 +265,17 @@ class BuildCourseSerializer(serializers.Serializer):
         return value
 
 
+# The clips a lesson may have: the teacher's Tibetan, chanting and prayers, and the translator.
+AUDIO_TRACKS = ("bo", "recitation", "translator")
+
+
 class LessonAudioSerializer(serializers.Serializer):
     """The clips the service cut for one lesson: track -> path inside the job folder."""
 
     tracks = serializers.DictField(child=serializers.CharField(max_length=512, validators=[validate_result_path]))
 
     def validate_tracks(self, value):
-        unknown = set(value) - {"bo", "translator"}
+        unknown = set(value) - set(AUDIO_TRACKS)
         if unknown:
             raise serializers.ValidationError(_("Unknown audio track: {tracks}.").format(tracks=", ".join(unknown)))
         return value

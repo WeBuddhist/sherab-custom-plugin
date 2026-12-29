@@ -102,6 +102,26 @@ class RecordingJob(TimeStampedModel):
     course_sections = models.JSONField(
         default=list, blank=True, help_text=_("The sections written into the course (usage keys).")
     )
+    # Taken when the author asks for a suggestion, so the AI continues the course instead of repeating it
+    # (course_from_recording.outline.course_so_far). Empty for a new course.
+    course_context = models.JSONField(
+        default=dict, blank=True, help_text=_("What the course already had: its sections and lessons, in short.")
+    )
+
+    # Lessons written again by the AI: two combined into one, or one split in two (course_from_recording.rewrite).
+    # The latest request, while the service writes it and after; and every lesson written so far, so the draft
+    # check knows which lessons may stand in it.
+    lesson_rewrite = models.JSONField(
+        default=dict, blank=True, help_text=_("The latest request to write lessons again, and its result.")
+    )
+    rewritten_lessons = models.JSONField(
+        default=dict, blank=True, help_text=_("The suggested lessons, and each one written again since.")
+    )
+    # Counts the author's saves of the draft. Each save says which one it follows, so a save from a page showing an
+    # older copy (another tab, another author) is refused rather than undoing what was saved since.
+    draft_revision = models.PositiveIntegerField(
+        default=0, help_text=_("How many times the author's draft has been saved.")
+    )
 
     class Meta:
         ordering = ["-created"]
@@ -120,6 +140,31 @@ class RecordingJob(TimeStampedModel):
     def extension(self):
         """'.mp3' for 'Day 1 Morning.MP3'."""
         return os.path.splitext(self.original_filename)[1].lower()
+
+
+class PrayerText(models.Model):
+    """
+    The text of a prayer recited in a job's recording, from a file the author uploaded (course_from_recording.prayers).
+    The service matches the chanting it transcribes to these texts, so the course shows the prayer as written.
+
+    Kept apart from RecordingJob so the tool page's frequent reads of a job never load the texts. A started-over
+    job keeps its prayers; a new job for the course may copy them (views.JobsView, JobReuseRecordingView).
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    job = models.ForeignKey(RecordingJob, on_delete=models.CASCADE, related_name="prayer_texts")
+    name = models.CharField(max_length=100, help_text=_("The file name without its extension."))
+    filename = models.CharField(max_length=255)
+    text = models.TextField()
+    syllables = models.PositiveIntegerField(default=0)
+    position = models.PositiveSmallIntegerField(default=0, help_text=_("The order the author gave the files in."))
+    created = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["position", "created"]
+
+    def __str__(self):
+        return f"{self.name} ({self.job_id})"
 
 
 # Steps the audio service reports while it works.
@@ -146,4 +191,12 @@ ACTIVE_STATUSES = (
     RecordingJob.Status.SUGGESTING,
     RecordingJob.Status.CUTTING_AUDIO,
     RecordingJob.Status.WRITING_COURSE,
+)
+
+# A recording on its way into the course: running, or waiting for the author. A course has one at a time, so
+# two never write into it at once; an upload that never finished doesn't count.
+BUSY_STATUSES = ACTIVE_STATUSES + (
+    RecordingJob.Status.NEEDS_SPEAKER_LABELS,
+    RecordingJob.Status.TRANSCRIPT_READY,
+    RecordingJob.Status.COURSE_DRAFT_READY,
 )

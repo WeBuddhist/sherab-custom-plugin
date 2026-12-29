@@ -9,7 +9,7 @@ from django.urls import reverse
 from opaque_keys.edx.keys import CourseKey
 from rest_framework.test import APIClient
 
-from course_from_recording.models import RecordingJob
+from course_from_recording.models import PrayerText, RecordingJob
 
 CONFIG = {
     "REDIS_URL": "redis://redis:6379/3",
@@ -40,6 +40,21 @@ class ServiceJobAPITest(TestCase):
 
     def patch(self, data):
         return self.client.patch(self.url(), data, format="json")
+
+    def test_the_prayer_texts_in_the_authors_order(self):
+        assert self.client.get(self.url()).data["prayer_count"] == 0
+        for position, name in enumerate(("Refuge", "Dedication")):
+            PrayerText.objects.create(job=self.job, name=name, filename=f"{name}.txt", text=f"{name} ཀ།",
+                                      position=position)
+        url = reverse("course_from_recording:service-job-prayers", kwargs={"job_id": self.job.id})
+
+        assert self.client.get(self.url()).data["prayer_count"] == 2
+        assert self.client.get(url).data == [
+            {"name": "Refuge", "text": "Refuge ཀ།"}, {"name": "Dedication", "text": "Dedication ཀ།"},
+        ]
+        assert APIClient().get(url).status_code == 403
+        missing = reverse("course_from_recording:service-job-prayers", kwargs={"job_id": uuid.uuid4()})
+        assert self.client.get(missing).status_code == 404
 
     def test_needs_the_shared_secret(self):
         assert APIClient().get(self.url()).status_code == 403

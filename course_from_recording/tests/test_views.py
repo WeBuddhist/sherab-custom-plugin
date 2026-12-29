@@ -2,10 +2,12 @@
 Tests for the Studio API (views.py). Run under CMS test settings.
 """
 
+import json
 from unittest import mock
 
 import redis
 from botocore.exceptions import ClientError
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from django.urls import reverse
 from opaque_keys.edx.keys import CourseKey
@@ -13,10 +15,11 @@ from rest_framework.test import APIClient
 
 from common.djangoapps.student.tests.factories import UserFactory
 from course_from_recording import services, views
-from course_from_recording.models import RecordingJob
+from course_from_recording.models import PrayerText, RecordingJob
 from course_from_recording.tests import views_outside_transactions
+from xmodule.modulestore.django import modulestore
 from xmodule.modulestore.tests.django_utils import ModuleStoreTestCase
-from xmodule.modulestore.tests.factories import CourseFactory
+from xmodule.modulestore.tests.factories import BlockFactory, CourseFactory
 
 CONFIG = {
     "REDIS_URL": "redis://redis:6379/3",
@@ -157,6 +160,27 @@ class StudioJobsAPITest(ModuleStoreTestCase):
     def test_create_for_a_missing_course_is_not_found(self):
         assert self.create(course_id="course-v1:Nope+Nope+2026").status_code == 404
 
+    def test_one_recording_at_a_time_per_course(self):
+        for busy in ("queued", "transcribing", "needs_speaker_labels", "transcript_ready", "course_draft_ready",
+                     "writing_course"):
+            job = self.make_job(status=busy)
+            response = self.create()
+            assert response.status_code == 409, busy
+            assert "already in progress" in response.data["error"]
+            job.delete()
+        assert not RecordingJob.objects.exists()
+        self.s3.generate_presigned_url.assert_not_called()
+
+    def test_another_recording_once_the_last_is_done(self):
+        # A finished course, a failure, a start-over or an upload that never finished don't block the next one.
+        for done in ("course_ready", "failed", "cancelled", "uploading"):
+            self.make_job(status=done)
+        assert self.create().status_code == 201
+
+    def test_a_recording_in_progress_in_another_course_doesnt_block(self):
+        self.make_job(status="transcribing", course_id=CourseFactory.create().id)
+        assert self.create().status_code == 201
+
     def test_non_author_is_forbidden(self):
         job = self.make_job()
         self.client.force_authenticate(UserFactory())
@@ -176,7 +200,9 @@ class StudioJobsAPITest(ModuleStoreTestCase):
 
     def test_latest_job_of_the_course(self):
         url = reverse("course_from_recording:jobs")
-        assert self.client.get(url, {"course_id": str(self.course.id)}).data == {"job": None, "max_upload_mb": 100}
+        assert self.client.get(url, {"course_id": str(self.course.id)}).data == {
+            "job": None, "course_name": self.course.display_name_with_default, "max_upload_mb": 100,
+        }
 
         self.make_job(original_filename="old.mp3")
         newer = self.make_job(original_filename="new.mp3")
@@ -184,6 +210,23 @@ class StudioJobsAPITest(ModuleStoreTestCase):
 
         response = self.client.get(url, {"course_id": str(self.course.id)})
         assert response.data["job"]["id"] == str(newer.id)
+
+    def test_a_finished_job_says_where_its_sections_are_today(self):
+        kept = BlockFactory.create(parent=self.course, category="chapter", display_name="Kept")
+        deleted = BlockFactory.create(parent=self.course, category="chapter", display_name="Deleted")
+        job = self.make_job(status="course_ready", course_sections=[str(deleted.location), str(kept.location)])
+        modulestore().delete_item(deleted.location, self.user.id)
+
+        response = self.client.get(reverse("course_from_recording:job", kwargs={"job_id": job.id}))
+
+        assert response.data["job"]["section_numbers"] == [None, 1]
+
+    def test_only_a_finished_job_looks_at_the_outline(self):
+        job = self.make_job(status="writing_course")
+        with mock.patch("course_from_recording.views.outline.section_numbers") as numbers:
+            response = self.client.get(reverse("course_from_recording:job", kwargs={"job_id": job.id}))
+        assert response.data["job"]["section_numbers"] is None
+        numbers.assert_not_called()
 
     def test_job_lists_download_links_for_its_outputs(self):
         job = self.make_job(status="transcript_ready", results={"transcript": "3-transcript/transcript.txt"})
@@ -205,6 +248,24 @@ class StudioJobsAPITest(ModuleStoreTestCase):
         assert response.status_code == 200
         assert response.data["job"]["status"] == "queued"
         self.redis.lpush.assert_called_once_with("studio_tool_service:jobs", f"course_from_recording:{job.id}")
+
+    def test_only_one_of_two_uploads_under_way_at_once_can_start(self):
+        # Two tabs (or two authors) each uploaded a recording: whichever starts first goes on, the other waits.
+        first, second = self.make_job(), self.make_job()
+        self.s3.head_object.return_value = {"ContentLength": 1000}
+
+        assert self.post_action("job-start", first).status_code == 200
+        response = self.post_action("job-start", second)
+
+        assert response.status_code == 409
+        assert "already in progress" in response.data["error"]
+        second.refresh_from_db()
+        assert second.status == "uploading"  # can still start once the first is done
+        self.redis.lpush.assert_called_once_with("studio_tool_service:jobs", f"course_from_recording:{first.id}")
+
+        first.status = "course_ready"
+        first.save()
+        assert self.post_action("job-start", second).status_code == 200
 
     def test_start_before_the_upload_finished(self):
         job = self.make_job()
@@ -393,6 +454,16 @@ class StudioJobsAPITest(ModuleStoreTestCase):
         assert self.start_over(job).status_code == 409
         self.s3.delete_objects.assert_not_called()
 
+    def test_a_finished_course_has_no_recording_left_to_keep(self):
+        # Its files were deleted when the course was written.
+        job = self.make_job(status="course_ready")
+        assert self.start_over(job).status_code == 409
+        self.s3.delete_objects.assert_not_called()
+        job.refresh_from_db()
+        assert job.status == "course_ready"
+
+        assert self.start_over(job, keep_recording=False).status_code == 200
+
     def test_no_start_over_while_the_recording_is_uploading(self):
         # The upload could land after the files were deleted, and stay in S3 for good.
         job = self.make_job(status="uploading")
@@ -401,6 +472,16 @@ class StudioJobsAPITest(ModuleStoreTestCase):
         self.s3.delete_objects.assert_not_called()
         job.refresh_from_db()
         assert job.status == "uploading"
+
+    def test_start_over_when_s3_keeps_some_files_says_so(self):
+        # S3 answers 200 and lists the files it could not delete.
+        job = self.make_job(status="cleaning")
+        self.files_in_folder(job, "job.json")
+        self.s3.delete_objects.return_value = {"Errors": [{"Key": "job.json", "Code": "AccessDenied"}]}
+
+        assert self.start_over(job).status_code == 503
+        job.refresh_from_db()
+        assert job.status == "cancelled"
 
     def test_start_over_when_s3_fails_still_stops_the_job(self):
         job = self.make_job(status="cleaning")
@@ -453,6 +534,16 @@ class StudioJobsAPITest(ModuleStoreTestCase):
             assert self.reuse(job).status_code == 409
         self.s3.copy.assert_not_called()
 
+    def test_reuse_waits_for_a_recording_in_progress(self):
+        old = self.make_job(status="cancelled", recording_kept=True)
+        self.make_job(status="transcribing")
+
+        assert self.reuse(old).status_code == 409
+
+        old.refresh_from_db()
+        assert old.recording_kept  # still there for when the other recording is done
+        self.s3.copy.assert_not_called()
+
     def test_reuse_needs_consent_and_valid_details(self):
         old = self.make_job(status="cancelled", recording_kept=True)
         assert self.reuse(old, consent=False).status_code == 400
@@ -480,6 +571,135 @@ class StudioJobsAPITest(ModuleStoreTestCase):
         assert RecordingJob.objects.count() == 1
         old.refresh_from_db()
         assert old.recording_kept
+
+    # Prayer texts
+
+    VERSE = "བྱང་ཆུབ་སེམས་མཆོག་རིན་པོ་ཆེ། །མ་སྐྱེས་པ་རྣམས་སྐྱེ་གྱུར་ཅིག །"
+
+    def prayer_file(self, name="Dedication.txt", text=None):
+        return SimpleUploadedFile(name, (text or self.VERSE).encode(), content_type="text/plain")
+
+    def multipart(self, url, payload, files):
+        return self.client.post(url, {"data": json.dumps(payload), "prayer_files": files}, format="multipart")
+
+    def create_with_prayers(self, files, **changes):
+        return self.multipart(reverse("course_from_recording:jobs"), self.create_payload(**changes), files)
+
+    def add_prayer(self, job, name="Heart Sutra", position=0):
+        return PrayerText.objects.create(
+            job=job, name=name, filename=f"{name}.txt", text=self.VERSE, syllables=14, position=position
+        )
+
+    def test_create_with_prayer_files_keeps_their_text(self):
+        response = self.create_with_prayers([self.prayer_file("Heart Sutra.txt"), self.prayer_file()])
+
+        assert response.status_code == 201
+        job = RecordingJob.objects.get()
+        assert [(p.name, p.filename, p.text, p.syllables) for p in job.prayer_texts.all()] == [
+            ("Heart Sutra", "Heart Sutra.txt", self.VERSE, 14), ("Dedication", "Dedication.txt", self.VERSE, 14),
+        ]
+        assert [prayer["name"] for prayer in response.data["job"]["prayer_texts"]] == ["Heart Sutra", "Dedication"]
+        assert job.metadata["teacher"] == "Geshe Tenzin"  # the details came in the "data" field
+
+    def test_a_job_without_prayers_has_none(self):
+        assert self.create().data["job"]["prayer_texts"] == []
+
+    def test_a_prayer_file_that_cant_be_used_creates_no_job(self):
+        for files in (
+            [self.prayer_file(text="Only English here, nothing to match the chanting to.")],
+            [self.prayer_file("prayer.pdf")],
+            [self.prayer_file(f"{n}.txt") for n in range(6)],
+        ):
+            response = self.create_with_prayers(files)
+            assert response.status_code == 400
+            assert response.data["field"] == "prayer_files"
+        assert not RecordingJob.objects.exists()
+        assert not PrayerText.objects.exists()
+
+    def test_the_details_must_be_json_in_a_multipart_request(self):
+        url = reverse("course_from_recording:jobs")
+        response = self.client.post(url, {"data": "not json", "prayer_files": [self.prayer_file()]}, format="multipart")
+        assert response.status_code == 400
+        assert not RecordingJob.objects.exists()
+
+    def test_a_new_job_keeps_the_prayers_of_the_job_started_over(self):
+        old = self.make_job(status="cancelled")
+        first, second = self.add_prayer(old, "Heart Sutra"), self.add_prayer(old, "Refuge", 1)
+
+        payload = self.create_payload(keep_prayers=[str(second.id)])
+        response = self.multipart(reverse("course_from_recording:jobs"), payload, [self.prayer_file()])
+
+        assert response.status_code == 201
+        new = RecordingJob.objects.exclude(id=old.id).get()
+        assert [p.name for p in new.prayer_texts.all()] == ["Refuge", "Dedication"]  # kept first, then new
+        assert [p.name for p in old.prayer_texts.all()] == ["Heart Sutra", "Refuge"]  # copied, not moved
+        assert first.id not in {p.id for p in new.prayer_texts.all()}
+        # As plain JSON too, when only kept prayers come along.
+        RecordingJob.objects.filter(id=new.id).update(status="cancelled")
+        assert self.create(keep_prayers=[str(first.id)]).status_code == 201
+        assert [p.name for p in RecordingJob.objects.first().prayer_texts.all()] == ["Heart Sutra"]
+
+    def test_prayers_of_another_course_cant_be_kept(self):
+        other = self.make_job(status="cancelled", course_id=CourseKey.from_string("course-v1:Other+x+2026"))
+        prayer = self.add_prayer(other)
+
+        response = self.create(keep_prayers=[str(prayer.id)])
+
+        assert response.status_code == 400
+        assert "no longer there" in response.data["error"]
+        assert RecordingJob.objects.count() == 1
+
+    def test_kept_and_new_prayers_together_are_at_most_five(self):
+        old = self.make_job(status="cancelled")
+        kept = [str(self.add_prayer(old, f"P{n}", n).id) for n in range(3)]
+        payload = self.create_payload(keep_prayers=kept)
+        files = [self.prayer_file(f"{n}.txt") for n in range(3)]
+        assert self.multipart(reverse("course_from_recording:jobs"), payload, files).status_code == 400
+
+    def test_reusing_a_recording_keeps_and_adds_prayers(self):
+        old = self.make_job(status="cancelled", recording_kept=True)
+        old.folder = services.new_job_folder(old)
+        old.save()
+        prayer = self.add_prayer(old)
+        url = reverse("course_from_recording:job-reuse-recording", kwargs={"job_id": old.id})
+        payload = {"consent": True, "details": self.create_payload()["details"], "keep_prayers": [str(prayer.id)]}
+
+        response = self.multipart(url, payload, [self.prayer_file()])
+
+        assert response.status_code == 200
+        new = RecordingJob.objects.exclude(id=old.id).get()
+        assert new.status == "queued"
+        assert [p.name for p in new.prayer_texts.all()] == ["Heart Sutra", "Dedication"]
+
+    def test_reuse_with_a_bad_prayer_file_keeps_the_recording_for_another_try(self):
+        old = self.make_job(status="cancelled", recording_kept=True)
+        url = reverse("course_from_recording:job-reuse-recording", kwargs={"job_id": old.id})
+        payload = {"consent": True, "details": self.create_payload()["details"]}
+
+        assert self.multipart(url, payload, [self.prayer_file("x.pdf")]).status_code == 400
+
+        old.refresh_from_db()
+        assert old.recording_kept and RecordingJob.objects.count() == 1
+        self.s3.copy.assert_not_called()
+
+    def test_reuse_when_the_copy_fails_leaves_no_prayers_behind(self):
+        old = self.make_job(status="cancelled", recording_kept=True)
+        self.s3.copy.side_effect = ClientError({"Error": {"Code": "500"}}, "CopyObject")
+        url = reverse("course_from_recording:job-reuse-recording", kwargs={"job_id": old.id})
+        payload = {"consent": True, "details": self.create_payload()["details"]}
+
+        assert self.multipart(url, payload, [self.prayer_file()]).status_code == 503
+        assert not PrayerText.objects.exists()
+
+    def test_starting_over_keeps_the_prayers(self):
+        job = self.make_job(status="transcript_ready")
+        self.add_prayer(job)
+        self.s3.get_paginator.return_value.paginate.return_value = [{"Contents": []}]
+
+        response = self.start_over(job)
+
+        assert response.status_code == 200
+        assert [prayer["name"] for prayer in response.data["job"]["prayer_texts"]] == ["Heart Sutra"]
 
     # Correcting the transcript
 

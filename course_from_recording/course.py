@@ -5,7 +5,9 @@ Write the approved draft into the course (phase 2), with the AI course creator's
 
 Every lesson the author kept becomes a subsection of four unit pages:
 
-    Listen       the lesson's audio (Tibetan track, translator's track) and the teacher's own words
+    Listen       the lesson's audio (chanting and prayers first, if any, under their own heading, with the text of
+                 each prayer the service matched the chanting to; then the Tibetan track and the translator's
+                 track) and the teacher's own words
     Key points   the summary and the key points
     Check        one practice question per Problem component, not graded; no try limit of its own (the
                  course's "Maximum Attempts" setting applies: unlimited unless the course sets a number)
@@ -13,17 +15,24 @@ Every lesson the author kept becomes a subsection of four unit pages:
 
 Sections are added at the end of the course outline and nothing is published: authors keep editing the
 draft in Studio. If any page can't be written, what was written is removed again (the builder's strict mode).
+
+Section titles are numbered on from the sections the course already has ("༥། title" after four), so a
+recording added to a course continues it. If the author chose one section (the draft's single_section), every
+kept lesson goes into one section titled with the draft's course_title.
 """
 
 import logging
 from xml.sax.saxutils import escape
 
 from botocore.exceptions import BotoCoreError, ClientError
+from django.utils import timezone
 from django.utils.translation import gettext as _
 
 from ai_course_creator.services.course_builder import CourseBuildError, apply_course_json, user_can_author
+from xmodule.modulestore.django import modulestore
 
 from . import services
+from .models import RecordingJob
 from .serializers import included_lessons
 
 log = logging.getLogger(__name__)
@@ -35,12 +44,20 @@ LABELS = {
     "key_points": "གནད་དོན་གཙོ་བོ།",
     "check": "སྦྱོང་ཚན།",
     "reflect": "བསམ་ཞིབ།",
-    "summary": "བསྡུས་དོན།",
+    # The heading over a lesson's main content (the draft's "summary": what the lesson teaches, written out).
+    "summary": "སློབ་ཚན་གྱི་ནང་དོན།",
     "teaching": "གསུང་ཆོས།",
+    # The heading over the chanting and prayers of a lesson, with their own player.
+    "recitation": "ཁ་འདོན།",
     "tibetan_track": "བོད་སྐད།",
     "translator_track": "ལོ་ཙཱ་བ།",
     "question": "དྲི་བ།",
     "explanation": "འགྲེལ་བཤད།",
+}
+
+# Labels courses were written with before, still recognised when a course is read back (outline.py).
+OLD_LABELS = {
+    "summary": ("བསྡུས་དོན།",),
 }
 
 TIBETAN_DIGITS = str.maketrans("0123456789", "༠༡༢༣༤༥༦༧༨༩")
@@ -79,15 +96,54 @@ def teacher_paragraphs(lines, edits, first, last):
     return paragraphs
 
 
+def recitation_texts(lines, start, end):
+    """
+    The prayers chanted in the lesson ``start``-``end`` (seconds), as written in the author's prayer files:
+    [(name, text)]. From the chanting lines the service matched to a prayer (their "prayer"); weak matches are
+    left out, so learners only read a prayer the tool is sure of. Neighbouring lines of the same prayer are one,
+    on a new line where the previous one ended a verse of the prayer (its "verse_end").
+    """
+    blocks = []
+    previous = None
+    verse_ended = False
+    for line in lines:
+        prayer = line.get("prayer") if line.get("speaker") == "chanting" else None
+        if line.get("speaker") == "no speech":
+            continue  # a pause in the chanting doesn't end the prayer
+        if not prayer or prayer.get("weak") or not start <= float(line["start"]) < end:
+            previous = None
+            continue
+        text = (prayer.get("text") or "").strip()
+        if not text:
+            continue
+        if previous == prayer["name"]:
+            blocks[-1] = (prayer["name"], blocks[-1][1] + ("\n" if verse_ended else " ") + text)
+        else:
+            blocks.append((prayer["name"], text))
+        previous = prayer["name"]
+        verse_ended = bool(prayer.get("verse_end"))
+    return blocks
+
+
+def _audio(url):
+    return f'<audio controls preload="none" src="{escape(url, {chr(34): "&quot;"})}"></audio>'
+
+
 def _player(label, url):
-    return (
-        f'<p class="recording-lesson__track"><strong>{escape(label)}</strong></p>\n'
-        f'<audio controls preload="none" src="{escape(url, {chr(34): "&quot;"})}"></audio>'
-    )
+    return f'<p class="recording-lesson__track"><strong>{escape(label)}</strong></p>\n' + _audio(url)
 
 
-def listen_html(tracks, translator_label, paragraphs):
+def listen_html(tracks, translator_label, paragraphs, prayers=()):
     parts = []
+    if tracks.get("recitation") or prayers:
+        parts.append(f"<h3>{escape(LABELS['recitation'])}</h3>")
+        if tracks.get("recitation"):
+            parts.append(_audio(tracks["recitation"]))
+        for name, text in prayers:
+            parts.append(f"<h4>{escape(name)}</h4>")
+            # The prayer's own line breaks (its verse lines) stay.
+            verse = "<br>\n".join(escape(line.strip()) for line in text.split("\n") if line.strip())
+            parts.append(f'<div lang="bo">\n<p>{verse}</p>\n</div>')
     if tracks.get("bo"):
         parts.append(_player(LABELS["tibetan_track"], tracks["bo"]))
     if tracks.get("translator"):
@@ -117,10 +173,10 @@ def _html(title, body):
     return {"type": "html", "title": title, "body": body}
 
 
-def lesson_units(lesson, tracks, translator_label, paragraphs):
+def lesson_units(lesson, tracks, translator_label, paragraphs, prayers=()):
     """The four pages of one lesson, in the AI course creator's course JSON. Empty pages are left out."""
     units = [{"title": LABELS["listen"], "components": [_html(LABELS["listen"], listen_html(
-        tracks, translator_label, paragraphs
+        tracks, translator_label, paragraphs, prayers
     ))]}]
     if lesson["summary"].strip() or lesson["key_points"]:
         units.append({"title": LABELS["key_points"], "components": [
@@ -147,10 +203,24 @@ def lesson_units(lesson, tracks, translator_label, paragraphs):
     return units
 
 
-def build_course_json(draft, lines, edits, audio_urls, translator_label):
-    """The draft as the AI course creator's course JSON: only the lessons kept, and sections that have any."""
+def section_title(number, title):
+    """The title as written in the course, "༥། title": the section's number in the course, in Tibetan digits."""
+    return f"{str(number).translate(TIBETAN_DIGITS)}། {title.strip()}"
+
+
+def build_course_json(draft, lines, edits, audio_urls, translator_label, first_number=1):
+    """
+    The draft as the AI course creator's course JSON: only the lessons kept, and sections that have any,
+    numbered from ``first_number``. One section of every kept lesson when the author chose single_section.
+    """
+    draft_sections = draft["sections"]
+    if draft.get("single_section"):
+        draft_sections = [{
+            "title": draft.get("course_title", ""),
+            "lessons": [lesson for section in draft["sections"] for lesson in section["lessons"]],
+        }]
     sections = []
-    for section in draft["sections"]:
+    for section in draft_sections:
         subsections = [
             {
                 "title": lesson["title"],
@@ -159,13 +229,17 @@ def build_course_json(draft, lines, edits, audio_urls, translator_label):
                     audio_urls.get(lesson["id"], {}),
                     translator_label,
                     teacher_paragraphs(lines, edits, lesson["first_line"], lesson["last_line"]),
+                    recitation_texts(lines, float(lesson["start"]), float(lesson["end"])),
                 ),
             }
             for lesson in section["lessons"]
             if lesson["include"]
         ]
         if subsections:
-            sections.append({"title": section["title"], "subsections": subsections})
+            sections.append({
+                "title": section_title(first_number + len(sections), section["title"]),
+                "subsections": subsections,
+            })
     return {"courseTitle": draft.get("course_title", ""), "sections": sections}
 
 
@@ -209,7 +283,12 @@ def write_course(job, lesson_audio):
         raise CourseWriteError(_("The lesson audio could not be copied. Try again in a few minutes.")) from error
 
     translator_label = (job.metadata.get("translator_language") or "").strip() or LABELS["translator_track"]
-    course_json = build_course_json(job.course_draft, lines, job.transcript_edits, audio_urls, translator_label)
+    # Counted now, not when the draft was suggested: the author may have changed the outline since. A failed
+    # attempt leaves nothing behind (strict mode), so a retry counts the same.
+    first_number = len(modulestore().get_course(job.course_id).children) + 1
+    course_json = build_course_json(
+        job.course_draft, lines, job.transcript_edits, audio_urls, translator_label, first_number
+    )
     # Strict: a lesson missing a page is not what the author approved, so one page that can't be made
     # removes everything written and fails.
     try:
@@ -220,3 +299,29 @@ def write_course(job, lesson_audio):
             _("The course could not be written into Studio, so nothing was added. Try again in a few minutes.")
         ) from error
     return result["sectionLocators"]
+
+
+def delete_working_files(job):
+    """
+    Once the course is written nothing reads the job's own files any more (the course plays its clips from the
+    public bucket, and another recording reads the course from Studio), so delete them all, the recording too,
+    rather than keep them in S3 for good. The job's record stays.
+
+    Returns how many files were deleted, or None if they could not all be: that is only logged, since the course
+    is fine, and the job keeps its list of files so a later call (the service's, or the
+    delete_finished_recording_files command) tries again.
+    """
+    if not job.results and not job.speaker_groups:
+        return 0  # already deleted
+    try:
+        deleted = services.delete_files(job)
+    except (BotoCoreError, ClientError, services.NotConfigured, services.FilesNotDeleted):
+        log.exception("Recording job %s: the course is written, but its files could not all be deleted", job.id)
+        return None
+    # The links to them would lead nowhere.
+    RecordingJob.objects.filter(id=job.id).update(
+        results={}, speaker_groups=[], recording_kept=False, modified=timezone.now()
+    )
+    job.results, job.speaker_groups, job.recording_kept = {}, [], False
+    log.info("Recording job %s: the course is written; %s working files deleted", job.id, deleted)
+    return deleted
